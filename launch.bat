@@ -121,10 +121,13 @@ if not errorlevel 1 (
 REM --- Check uv ---
 "%VENV_PYTHON%" -m pip show uv >nul 2>&1
 if errorlevel 1 (
-    echo [FAIL] uv package manager not found in venv.
-    echo        Install: python -m pip install uv
-    pause
-    exit /b 1
+    where uv >nul 2>&1
+    if errorlevel 1 (
+        echo [FAIL] uv package manager not found in venv or on PATH.
+        echo        Install: python -m pip install uv
+        pause
+        exit /b 1
+    )
 )
 echo [OK] uv
 
