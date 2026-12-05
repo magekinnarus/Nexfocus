@@ -20,6 +20,7 @@ class TaskState:
     aspect_ratios_selection: str = "1024x1024"
     image_number: int = 1
     output_format: str = "png"
+    output_folder: str = ""
     seed: int = -1
     sharpness: float = 2.0
     cfg_scale: float = 4.0

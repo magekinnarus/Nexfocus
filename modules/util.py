@@ -5,6 +5,7 @@ import datetime
 import random
 import math
 import os
+import ntpath
 import cv2
 import re
 from typing import List, Tuple, AnyStr, NamedTuple
@@ -172,14 +173,96 @@ def join_prompts(*args, **kwargs):
     return ', '.join(prompts)
 
 
-def generate_temp_filename(folder='./outputs/', extension='png'):
+INVALID_OUTPUT_FOLDER_CHARS = set('<>:"|?*')
+WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    ['CON', 'PRN', 'AUX', 'NUL']
+    + [f'{prefix}{number}' for prefix in ('COM', 'LPT') for number in range(1, 10)]
+)
+
+
+def normalize_output_folder(output_folder=None) -> str:
+    """Validate and normalize an optional relative output folder inside outputs/."""
+    if output_folder is None:
+        return ''
+    raw = str(output_folder)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError('Output folder must not contain null bytes or control characters.')
+
+    cleaned = raw.strip()
+    if not cleaned:
+        return ''
+
+    if cleaned.startswith(('/', '\\')) or ntpath.splitdrive(cleaned)[0]:
+        raise ValueError('Output folder must be a relative folder inside outputs/, not an absolute or rooted path.')
+
+    if any(ch in INVALID_OUTPUT_FOLDER_CHARS for ch in cleaned):
+        raise ValueError('Output folder contains invalid characters (<>:"|?*).')
+
+    trimmed = cleaned.rstrip('/\\')
+    if not trimmed:
+        raise ValueError('Output folder must be a relative folder inside outputs/.')
+
+    segments = trimmed.replace('\\', '/').split('/')
+    for seg in segments:
+        if seg == '' or seg.strip() == '':
+            raise ValueError('Output folder must not contain empty path segments.')
+        if seg in ('.', '..'):
+            raise ValueError("Output folder must not contain '.' or '..' segments.")
+        if seg.endswith((' ', '.')):
+            raise ValueError('Output folder names must not end with a space or a dot.')
+        if seg.split('.', 1)[0].rstrip(' ').upper() in WINDOWS_RESERVED_DEVICE_NAMES:
+            raise ValueError(
+                f"Output folder must not use a Windows reserved device name ('{seg}'), such as CON, NUL or COM1."
+            )
+
+    return '/'.join(segments)
+
+
+def _is_strictly_inside(base_path, target_path) -> bool:
+    base_cmp = os.path.normcase(base_path)
+    target_cmp = os.path.normcase(target_path)
+    try:
+        common = os.path.commonpath([base_cmp, target_cmp])
+    except ValueError:  # different drives, or a device-namespace path
+        return False
+    return common == base_cmp and target_cmp != base_cmp
+
+
+def resolve_output_folder(base_folder, output_folder=None):
+    """Resolve a validated relative output folder strictly inside base_folder, or return None if empty."""
+    normalized = normalize_output_folder(output_folder)
+    if not normalized:
+        return None
+
+    base_abs = os.path.abspath(base_folder)
+    target_dir = os.path.abspath(os.path.join(base_abs, *normalized.split('/')))
+    # Check the path that is actually returned, and where it leads through links.
+    if not (
+        _is_strictly_inside(base_abs, target_dir)
+        and _is_strictly_inside(os.path.realpath(base_abs), os.path.realpath(target_dir))
+    ):
+        raise ValueError('Output folder must stay strictly inside the outputs directory.')
+
+    relative = os.path.relpath(target_dir, base_abs).replace(os.sep, '/')
+    if os.path.normcase(relative) != os.path.normcase(normalized):
+        raise ValueError('Output folder name would be rewritten by the operating system.')
+
+    return normalized, target_dir
+
+
+def generate_temp_filename(folder='./outputs/', extension='png', output_folder=None):
     current_time = datetime.datetime.now()
     date_string = current_time.strftime("%Y-%m-%d")
     time_string = current_time.strftime("%Y-%m-%d_%H-%M-%S")
     random_number = random.randint(1000, 9999)
     filename = f"{time_string}_{random_number}.{extension}"
-    result = os.path.join(folder, date_string, filename)
-    return date_string, os.path.abspath(result), filename
+    resolved = resolve_output_folder(folder, output_folder)
+    if resolved is None:
+        result = os.path.join(folder, date_string, filename)
+        return date_string, os.path.abspath(result), filename
+    folder_label, target_dir = resolved
+    result = os.path.join(target_dir, filename)
+    return folder_label, os.path.abspath(result), filename
 
 
 def sha256(filename, use_addnet_hash=False, length=HASH_SHA256_LENGTH):

@@ -79,6 +79,7 @@ PARAM_REGISTRY: List[ParamDef] = [
     ParamDef('prompt_preset_selections', 'prompt_preset_selections', [], list),
     ParamDef('aspect_ratios_selection', 'aspect_ratios_selection', '1024x1024', str),
     ParamDef('output_format', 'output_format', 'png', str),
+    ParamDef('output_folder', 'output_folder', '', str),
     ParamDef('image_seed', 'seed', -1, int),
     ParamDef('sharpness', 'sharpness', 2.0, float),
     ParamDef('guidance_scale', 'cfg_scale', 7.0, float),

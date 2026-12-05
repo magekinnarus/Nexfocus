@@ -222,6 +222,28 @@
                 "url": "https://huggingface.co/Old-Fisherman/Fooocus_Nex/resolve/main/loras/sdxl/sinfully_stylish.safetensors"
             },
             "registration_state": "sourced_registered"
+        },
+        {
+            "id": "huggingface.lora.sdxl.illustrious.detailer2",
+            "alias": "detailer2",
+            "name": "Detailer2.safetensors",
+            "display_name": "Detailer2",
+            "model_type": "lora",
+            "architecture": "sdxl",
+            "sub_architecture": "illustrious",
+            "root_key": "loras",
+            "asset_group_key": "illustrious.detailer2",
+            "thumbnail_library_relative": "thumbnails/loras/sdxl/illustrious/sdxl_illustrious_lora_detailer2.jpg",
+            "source_provider": "huggingface",
+            "source_version_id": null,
+            "visibility": "generic",
+            "preset_managed": false,
+            "token_required": false,
+            "source": {
+                "url": "https://huggingface.co/Old-Fisherman/Fooocus_Nex/resolve/main/loras/sdxl/Detailer2.safetensors",
+                "token_env": "HF_TOKEN"
+            },
+            "registration_state": "sourced_registered"
         }
     ]
 }

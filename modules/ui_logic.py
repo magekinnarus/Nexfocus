@@ -6,6 +6,7 @@ import random
 import os
 import json
 import html
+import urllib.parse
 import time
 import numpy as np
 import shared
@@ -42,7 +43,7 @@ from modules.ui_gradio_extensions import javascript_html, css_html
 from modules.auth import auth_enabled, check_auth
 from modules.route_intent import normalize_current_tab
 from modules.pipeline.workflow_legacy_adapter import capture_workflow_selection
-from modules.util import get_enabled_loras, is_json
+from modules.util import get_enabled_loras, is_json, resolve_output_folder
 CompletedTaskRecord = runtime_surface_state.CompletedTaskRecord
 completed_tasks_history = runtime_surface_state.completed_tasks_history
 _last_rendered_completed_queue_html = None
@@ -293,6 +294,11 @@ def _has_controlnet_slot_input(named_args):
 
 def validate_user_correctable_generate_request(named_args, workflow_selection=None):
     """Return guidance for requests the user can correct before queueing."""
+    try:
+        resolve_output_folder(modules.config.path_outputs, named_args.get('output_folder', ''))
+    except ValueError as exc:
+        return str(exc)
+
     selection = workflow_selection or capture_workflow_selection(named_args, queue_capture=True)
     if (
         selection.source_surface == 'inpaint'
@@ -610,11 +616,18 @@ def refresh_seed(r, seed_string):
             pass
         return random.randint(constants.MIN_SEED, constants.MAX_SEED)
 
-def update_history_link(output_format=None):
+def update_history_link(output_format=None, output_folder=None):
     if args_manager.args.disable_image_log:
         return gr.update(value='')
 
-    return gr.update(value=f'<a href="file={get_current_html_path(output_format)}" target="_blank">\U0001F4DA History Log</a>')
+    try:
+        html_path = get_current_html_path(output_format, output_folder=output_folder)
+    except ValueError as exc:
+        return gr.update(value=f'<span>Invalid Output Folder: {html.escape(str(exc))}</span>')
+
+    url_path = urllib.parse.quote(html_path.replace('\\', '/'), safe='/:')
+    escaped_path = html.escape(url_path, quote=True)
+    return gr.update(value=f'<a href="file={escaped_path}" target="_blank">\U0001F4DA History Log</a>')
 
 def update_aspect_ratio_choices_for_model(base_model_name, current_aspect_ratio):
     labels = modules.config.get_aspect_ratio_labels_for_model(base_model_name)
@@ -1235,7 +1248,7 @@ def register_all_events(ctrls_dict, currentTask_component, ui_elements):
     seed_random.change(random_checked, inputs=[seed_random], outputs=[image_seed],
                        queue=False, show_progress=False)
 
-    shared.gradio_root.load(update_history_link, outputs=history_link, queue=False, show_progress=False)
+    shared.gradio_root.load(update_history_link, inputs=[output_format, output_folder], outputs=history_link, queue=False, show_progress=False)
 
     prompt_preset_selections.change(update_prompt_preset_label, inputs=prompt_preset_selections, outputs=prompt_preset_selections_accordion, queue=False, show_progress=False)
 
@@ -1284,7 +1297,15 @@ def register_all_events(ctrls_dict, currentTask_component, ui_elements):
 
     output_format.change(
         update_history_link,
-        inputs=[output_format],
+        inputs=[output_format, output_folder],
+        outputs=[history_link],
+        queue=False,
+        show_progress=False,
+    )
+
+    output_folder.change(
+        update_history_link,
+        inputs=[output_format, output_folder],
         outputs=[history_link],
         queue=False,
         show_progress=False,
@@ -1411,7 +1432,7 @@ def register_all_events(ctrls_dict, currentTask_component, ui_elements):
             inputs=[current_tasks_state],
             outputs=[currentTask, preview_column, gallery_column],
         ) \
-        .then(fn=update_history_link, outputs=history_link)
+        .then(fn=update_history_link, inputs=[output_format, output_folder], outputs=history_link)
 
     release_cn_cache_btn.click(
         fn=release_controlnet_cache_clicked,

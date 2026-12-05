@@ -506,6 +506,7 @@ with shared.gradio_root:
                 debug_panel_result = advanced_panel.build_debug_tab()
                 sharpness = debug_panel_result['sharpness']
                 output_format = debug_panel_result['output_format']
+                output_folder = debug_panel_result['output_folder']
                 adm_scaler_positive = debug_panel_result['adm_scaler_positive']
                 adm_scaler_negative = debug_panel_result['adm_scaler_negative']
                 adm_scaler_end = debug_panel_result['adm_scaler_end']
@@ -553,6 +554,7 @@ with shared.gradio_root:
             'prompt_preset_selections': prompt_preset_selections,
             'aspect_ratios_selection': aspect_ratios_selection,
             'output_format': output_format,
+            'output_folder': output_folder,
             'image_seed': image_seed,
             'sharpness': sharpness,
             'guidance_scale': guidance_scale,

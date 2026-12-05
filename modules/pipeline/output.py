@@ -294,6 +294,7 @@ def save_and_log(task_state, height, width, images, task_dict, use_expansion, lo
                 task_dict,
                 persist_image,
                 clipboard_metadata=v2_record,
+                output_folder=getattr(task_state, 'output_folder', ''),
             )
         )
 

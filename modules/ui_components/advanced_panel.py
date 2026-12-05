@@ -1,4 +1,4 @@
-﻿import gradio as gr
+import gradio as gr
 import modules.config
 import modules.flags as flags
 import args_manager
@@ -143,6 +143,14 @@ def build_debug_tab():
         label='Output Format',
         choices=flags.OutputFormat.list(),
         value=modules.config.default_output_format
+    )
+
+    results['output_folder'] = gr.Textbox(
+        label='Output Folder',
+        value='',
+        max_lines=1,
+        placeholder='Leave empty for date folders (e.g. latent/seed42)',
+        info='Optional subfolder inside outputs/. Leave empty for YYYY-MM-DD date folders; nested folders like latent/seed42 are allowed.'
     )
 
     return results

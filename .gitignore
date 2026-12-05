@@ -60,6 +60,7 @@ config_old.txt
 /archived/
 /backend/gguf/sdxl_glass_pipeline.py
 /thumbnails/private/
+/thumbnails/extra/
 notebooks/
 scratch/
 /test_old/

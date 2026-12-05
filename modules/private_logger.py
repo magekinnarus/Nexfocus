@@ -1,4 +1,5 @@
 import os
+import re
 import args_manager
 import modules.config
 import html
@@ -13,11 +14,39 @@ from modules.util import generate_temp_filename
 
 log_cache = {}
 
+CHRONOLOGICAL_LOG_MARKER = '<!--nexfocus-log-order:chronological-->'
+LOG_SPLIT_MARKER = '<!--fooocus-log-split-->'
+LATEST_ANCHOR = '<div id="latest"></div>'
+_IMAGE_CONTAINER_START_RE = re.compile(r'<div\b[^>]*\bclass=["\']image-container["\'][^>]*>')
 
-def get_current_html_path(output_format=None):
+
+def _extract_middle_part(existing_html: str) -> str:
+    existing_split = existing_html.split(LOG_SPLIT_MARKER)
+    if len(existing_split) == 3:
+        return existing_split[1]
+    return existing_split[0]
+
+
+def _reverse_legacy_middle_part(middle_part: str) -> str:
+    matches = list(_IMAGE_CONTAINER_START_RE.finditer(middle_part))
+    if not matches:
+        return middle_part
+    prefix = middle_part[:matches[0].start()]
+    blocks = [
+        middle_part[matches[idx].start():(matches[idx + 1].start() if idx + 1 < len(matches) else len(middle_part))]
+        for idx in range(len(matches))
+    ]
+    reversed_blocks = ''.join(block.rstrip('\r\n') + '\n\n' for block in reversed(blocks))
+    return prefix + reversed_blocks
+
+
+def get_current_html_path(output_format=None, output_folder=None):
     output_format = output_format if output_format else modules.config.default_output_format
-    date_string, local_temp_filename, only_name = generate_temp_filename(folder=modules.config.path_outputs,
-                                                                         extension=output_format)
+    folder_label, local_temp_filename, only_name = generate_temp_filename(
+        folder=modules.config.path_outputs,
+        extension=output_format,
+        output_folder=output_folder,
+    )
     html_name = os.path.join(os.path.dirname(local_temp_filename), 'log.html')
     return html_name
 
@@ -30,11 +59,18 @@ def log(
     task=None,
     persist_image=True,
     clipboard_metadata: dict | None = None,
+    output_folder=None,
 ) -> str:
     disable_image_log = getattr(args_manager.args, 'disable_image_log', False)
-    path_outputs = modules.config.temp_path if disable_image_log or not persist_image else modules.config.path_outputs
+    use_temp_outputs = disable_image_log or not persist_image
+    path_outputs = modules.config.temp_path if use_temp_outputs else modules.config.path_outputs
+    effective_output_folder = None if use_temp_outputs else output_folder
     output_format = output_format if output_format else modules.config.default_output_format
-    date_string, local_temp_filename, only_name = generate_temp_filename(folder=path_outputs, extension=output_format)
+    folder_label, local_temp_filename, only_name = generate_temp_filename(
+        folder=path_outputs,
+        extension=output_format,
+        output_folder=effective_output_folder,
+    )
     os.makedirs(os.path.dirname(local_temp_filename), exist_ok=True)
 
     parsed_parameters = metadata_parser.to_string(metadata.copy()) if metadata_parser is not None else ''
@@ -110,18 +146,26 @@ def log(
         </script>"""
     )
 
-    begin_part = f"<!DOCTYPE html><html><head><title>Nexfocus Image Log {date_string}</title>{css_styles}</head><body>{js}<p>Nexfocus Image Log {date_string} (private)</p>\n<p>Metadata is embedded if enabled in the config or developer debug mode. You can find the information for each image in line Metadata Scheme.</p><!--fooocus-log-split-->\n\n"
-    end_part = f'\n<!--fooocus-log-split--></body></html>'
+    escaped_label = html.escape(folder_label)
+    begin_part = (
+        f"<!DOCTYPE html><html><head><title>Nexfocus Image Log {escaped_label}</title>{css_styles}</head>"
+        f"<body>{js}{CHRONOLOGICAL_LOG_MARKER}"
+        f"<p>Nexfocus Image Log {escaped_label} (private)</p>\n"
+        f"<p><a href=\"#latest\">Jump to latest</a></p>\n"
+        f"<p>Metadata is embedded if enabled in the config or developer debug mode. You can find the information for each image in line Metadata Scheme.</p>"
+        f"{LOG_SPLIT_MARKER}\n\n"
+    )
+    end_part = f"\n{LOG_SPLIT_MARKER}{LATEST_ANCHOR}</body></html>"
 
     middle_part = log_cache.get(html_name, "")
 
     if middle_part == "":
         if os.path.exists(html_name):
-            existing_split = open(html_name, 'r', encoding='utf-8').read().split('<!--fooocus-log-split-->')
-            if len(existing_split) == 3:
-                middle_part = existing_split[1]
-            else:
-                middle_part = existing_split[0]
+            with open(html_name, 'r', encoding='utf-8') as f:
+                existing_html = f.read()
+            middle_part = _extract_middle_part(existing_html)
+            if CHRONOLOGICAL_LOG_MARKER not in existing_html:
+                middle_part = _reverse_legacy_middle_part(middle_part)
 
     div_name = only_name.replace('.', '_')
     item = f"<div id=\"{div_name}\" class=\"image-container\"><hr><table><tr>\n"
@@ -151,7 +195,7 @@ def log(
     item += "</td>"
     item += "</tr></table></div>\n\n"
 
-    middle_part = item + middle_part
+    middle_part = middle_part + item
 
     with open(html_name, 'w', encoding='utf-8') as f:
         f.write(begin_part + middle_part + end_part)
