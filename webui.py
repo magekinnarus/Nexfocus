@@ -91,6 +91,14 @@ with shared.gradio_root:
 </div>
                         """
                     )
+                with gr.Tab(label='Logs', id='log_viewer_workspace'):
+                    gr.HTML(
+                        """
+<div id="nex-log-viewer-panel" class="nex-log-viewer-panel">
+  <nex-log-panel id="nex-log-panel"></nex-log-panel>
+</div>
+                        """
+                    )
             gr.HTML('<div id="nex-runtime-status-panel" class="nex-runtime-status-panel"></div>')
             with gr.Row():
                 with gr.Column(scale=17):
@@ -768,6 +776,8 @@ def patched_create_app(*args, **kwargs):
     app.include_router(model_router)
     from modules.tag_help_api import tag_help_router
     app.include_router(tag_help_router)
+    from modules.log_panel_api import log_panel_router
+    app.include_router(log_panel_router)
     return app
 
 gradio.routes.App.create_app = patched_create_app

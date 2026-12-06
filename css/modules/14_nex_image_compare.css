@@ -72,10 +72,86 @@
   border-left: none;
 }
 
-.nco-label {
+.nco-chrome {
   position: absolute;
   top: 12px;
   left: 12px;
+  right: 12px;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.nco-tag,
+.nco-dim,
+.nco-model {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(10, 14, 24, 0.72);
+  color: rgba(224, 231, 240, 0.9);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.nco-dim:empty {
+  display: none;
+}
+
+.nco-model {
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nco-tag.is-preview {
+  background: #ecaf5c;
+  color: #1a1408;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  box-shadow: 0 0 0 1px rgba(26, 20, 8, 0.6), 0 0 10px rgba(236, 175, 92, 0.45);
+}
+
+.nco-load-full {
+  pointer-events: auto;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(236, 175, 92, 0.7);
+  background: rgba(10, 14, 24, 0.82);
+  color: #ecaf5c;
+  font-size: 0.72rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.nco-load-full:hover {
+  background: rgba(236, 175, 92, 0.2);
+}
+
+.nco-load-full[hidden],
+.nco-header-btn[hidden] {
+  display: none;
+}
+
+.nco-header-btn {
+  width: auto;
+  padding: 0 10px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.nco-label {
+  position: static;
   z-index: 2;
   display: inline-flex;
   align-items: center;

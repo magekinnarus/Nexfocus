@@ -12,9 +12,12 @@
         content: null,
         modeButton: null,
         closeButton: null,
+        scaleButton: null,
+        loadAllButton: null,
         resizeHandle: null,
         items: [],
         mode: "full",
+        scaleMode: "fit",
         camera: {
             zoom: 1,
             centerX: 0.5,
@@ -31,6 +34,12 @@
 
     function clamp(value, min, max) {
         return Math.min(max, Math.max(min, value));
+    }
+
+    function escapeHtml(value) {
+        return String(value == null ? "" : value)
+            .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
     }
 
     function toAbsoluteUrl(value) {
@@ -179,6 +188,8 @@
             <div class="panel-header nex-compare-overlay__header">
                 <span class="panel-title">Compare Viewer</span>
                 <div class="panel-controls">
+                    <button id="nex-compare-load-all" class="panel-window-btn nco-header-btn" title="Replace every preview with its full image" hidden>Load All Full</button>
+                    <button id="nex-compare-scale" class="panel-window-btn nco-header-btn" title="Fit: each image fills its cell. Same: images keep their true relative pixel sizes">Scale: Fit</button>
                     <button id="nex-compare-mode" class="panel-window-btn" title="Switch to windowed view">[]</button>
                     <button id="nex-compare-close" class="panel-window-btn" title="Close">x</button>
                 </div>
@@ -195,8 +206,13 @@
         state.content = panel.querySelector(".nex-compare-overlay__content");
         state.modeButton = panel.querySelector("#nex-compare-mode");
         state.closeButton = panel.querySelector("#nex-compare-close");
+        state.scaleButton = panel.querySelector("#nex-compare-scale");
+        state.loadAllButton = panel.querySelector("#nex-compare-load-all");
         state.resizeHandle = panel.querySelector(".nex-compare-overlay__resize");
 
+        state.scaleButton.addEventListener("click", toggleScaleMode);
+        state.loadAllButton.addEventListener("click", loadAllFull);
+        state.content.addEventListener("click", handleContentClick);
         state.modeButton.addEventListener("click", toggleMode);
         state.closeButton.addEventListener("click", closeCompare);
         state.resizeHandle.addEventListener("mousedown", startResize);
@@ -222,8 +238,91 @@
                 stagingName: item.stagingName || "",
                 filename: item.filename || getFilenameFromUrl(item.absoluteUrl || item.relativeUrl || item.url || ""),
                 absoluteUrl: toAbsoluteUrl(item.absoluteUrl || item.relativeUrl || item.url || ""),
+                fullUrl: toAbsoluteUrl(item.fullUrl || ""),
+                isPreview: Boolean(item.isPreview),
+                model: String(item.model || ""),
+                width: Number(item.width) || 0,
+                height: Number(item.height) || 0,
+                sourceLog: String(item.sourceLog || ""),
             })).filter((item) => item.absoluteUrl)
             : [];
+    }
+
+    function canLoadFull(item) {
+        return Boolean(item && item.isPreview && item.fullUrl);
+    }
+
+    function loadFull(index) {
+        const item = state.items[index];
+        if (!canLoadFull(item)) {
+            return;
+        }
+        item.isPreview = false;
+        item.absoluteUrl = item.fullUrl;
+        const image = getImage(index);
+        if (image) {
+            image.addEventListener("load", queueSync, { once: true });
+            image.src = item.fullUrl;
+        }
+        updateSlotChrome(index);
+        updateHeaderButtons();
+        queueSync();
+    }
+
+    function loadAllFull() {
+        state.items.forEach((item, index) => loadFull(index));
+    }
+
+    function handleContentClick(event) {
+        const button = event.target && event.target.closest ? event.target.closest("[data-action='load-full']") : null;
+        if (!button) {
+            return;
+        }
+        event.preventDefault();
+        loadFull(Number(button.dataset.slotIndex || -1));
+    }
+
+    function toggleScaleMode() {
+        state.scaleMode = state.scaleMode === "fit" ? "same-scale" : "fit";
+        resetCamera();
+        updateHeaderButtons();
+        queueSync();
+    }
+
+    function updateHeaderButtons() {
+        if (state.scaleButton) {
+            state.scaleButton.textContent = state.scaleMode === "same-scale" ? "Scale: Same" : "Scale: Fit";
+        }
+        if (state.loadAllButton) {
+            state.loadAllButton.hidden = !state.items.some(canLoadFull);
+        }
+    }
+
+    function getSlotDimensionText(item, image) {
+        const width = item.width > 0 && item.height > 0 ? item.width : (image?.naturalWidth || 0);
+        const height = item.width > 0 && item.height > 0 ? item.height : (image?.naturalHeight || 0);
+        return width && height ? `${width}×${height}` : "";
+    }
+
+    function updateSlotChrome(index) {
+        const item = state.items[index];
+        const cell = state.panel?.querySelector(`.nco-cell[data-slot-index="${index}"]`);
+        if (!item || !cell) {
+            return;
+        }
+        const tag = cell.querySelector(".nco-tag");
+        if (tag) {
+            tag.textContent = item.isPreview ? "PREVIEW" : "FULL";
+            tag.classList.toggle("is-preview", item.isPreview);
+        }
+        const loadButton = cell.querySelector(".nco-load-full");
+        if (loadButton) {
+            loadButton.hidden = !canLoadFull(item);
+        }
+        const dim = cell.querySelector(".nco-dim");
+        if (dim) {
+            dim.textContent = getSlotDimensionText(item, getImage(index));
+        }
     }
 
     function openCompare(rawItems) {
@@ -236,10 +335,12 @@
 
         resetCamera();
         state.mode = "full";
+        state.scaleMode = "fit";
         state.compactRect = state.compactRect || createDefaultCompactRect();
         state.panel.classList.remove("is-hidden");
         applyWindowMode();
         render();
+        updateHeaderButtons();
         announceCompareState();
     }
 
@@ -256,6 +357,8 @@
         state.panel.classList.remove("dragging", "resizing", "is-compact");
         state.content.innerHTML = `<div class="nco-empty">Select up to 4 staged images, then press Compare.</div>`;
         resetCamera();
+        state.scaleMode = "fit";
+        updateHeaderButtons();
         announceCompareState();
         window.dispatchEvent(new CustomEvent("nex-compare:closed"));
     }
@@ -338,13 +441,19 @@
             <div class="nco-grid" style="--nco-cols:${state.items.length};">
                 ${state.items.map((item, index) => `
                     <article class="nco-cell" data-slot-index="${index}">
-                        <span class="nco-label">${item.slotLabel}</span>
+                        <div class="nco-chrome">
+                            <span class="nco-label">${escapeHtml(item.slotLabel)}</span>
+                            ${(item.isPreview || item.fullUrl) ? `<span class="nco-tag${item.isPreview ? " is-preview" : ""}">${item.isPreview ? "PREVIEW" : "FULL"}</span>` : ""}
+                            ${canLoadFull(item) ? `<button type="button" class="nco-load-full" data-action="load-full" data-slot-index="${index}" title="Replace this preview with the full image">Load Full</button>` : ""}
+                            <span class="nco-dim">${escapeHtml(getSlotDimensionText(item, null))}</span>
+                            ${item.model ? `<span class="nco-model" title="${escapeHtml(item.sourceLog)}">${escapeHtml(item.model)}</span>` : ""}
+                        </div>
                         <div class="nco-viewport" data-slot-index="${index}">
                             <img
                                 class="nco-image"
                                 data-slot-index="${index}"
-                                src="${item.absoluteUrl}"
-                                alt="${item.filename}"
+                                src="${escapeHtml(item.absoluteUrl)}"
+                                alt="${escapeHtml(item.filename)}"
                                 draggable="false"
                             >
                         </div>
@@ -356,7 +465,10 @@
         state.items.forEach((item, index) => {
             const image = getImage(index);
             if (image) {
-                image.addEventListener("load", queueSync, { once: true });
+                image.addEventListener("load", () => {
+                    updateSlotChrome(index);
+                    queueSync();
+                }, { once: true });
             }
         });
 
@@ -391,6 +503,39 @@
         };
     }
 
+    // True full-resolution size of a slot. Logged W x H wins when it matches the loaded image's aspect
+    // (a preview keeps the full image's aspect); otherwise the loaded pixels are the best truth we have.
+    function getFullSize(index, image) {
+        const item = state.items[index];
+        const naturalWidth = image?.naturalWidth || 0;
+        const naturalHeight = image?.naturalHeight || 0;
+        if (item && item.width > 0 && item.height > 0) {
+            if (!naturalWidth || !naturalHeight) {
+                return { width: item.width, height: item.height };
+            }
+            const aspectDrift = Math.abs((item.width / item.height) / (naturalWidth / naturalHeight) - 1);
+            if (aspectDrift <= 0.02) {
+                return { width: item.width, height: item.height };
+            }
+        }
+        return naturalWidth && naturalHeight ? { width: naturalWidth, height: naturalHeight } : null;
+    }
+
+    // One scale for every slot: the smallest fit-to-viewport ratio, so relative pixel sizes stay true.
+    function getSharedBaseScale() {
+        let shared = Infinity;
+        state.items.forEach((item, index) => {
+            const viewport = getViewport(index);
+            const image = getImage(index);
+            const full = viewport && image ? getFullSize(index, image) : null;
+            if (!full || !viewport.clientWidth || !viewport.clientHeight) {
+                return;
+            }
+            shared = Math.min(shared, viewport.clientWidth / full.width, viewport.clientHeight / full.height);
+        });
+        return Number.isFinite(shared) ? shared : 0;
+    }
+
     function getMetrics(index, cameraOverride = state.camera) {
         const viewport = getViewport(index);
         const image = getImage(index);
@@ -402,9 +547,16 @@
         const viewportHeight = viewport.clientHeight || 0;
         const naturalWidth = image.naturalWidth || 0;
         const naturalHeight = image.naturalHeight || 0;
-        const fitted = fitContain(naturalWidth, naturalHeight, viewportWidth, viewportHeight);
+        let fitted = fitContain(naturalWidth, naturalHeight, viewportWidth, viewportHeight);
         if (!fitted) {
             return null;
+        }
+        if (state.scaleMode === "same-scale") {
+            const full = getFullSize(index, image);
+            const shared = getSharedBaseScale();
+            if (full && shared > 0) {
+                fitted = { width: full.width * shared, height: full.height * shared };
+            }
         }
 
         const zoom = clamp(cameraOverride.zoom, MIN_ZOOM, MAX_ZOOM);
@@ -441,13 +593,28 @@
         };
     }
 
-    function clampCameraFromReference(index) {
-        const metrics = getMetrics(index);
-        if (!metrics) {
+    // The shared camera may roam anywhere at least one slot can reach; each slot still clamps itself
+    // in getMetrics, so no slot pans past its own edges while a wider/taller one keeps panning freely.
+    function clampCameraAcrossSlots() {
+        let minCenterX = Infinity;
+        let maxCenterX = -Infinity;
+        let minCenterY = Infinity;
+        let maxCenterY = -Infinity;
+        state.items.forEach((item, index) => {
+            const metrics = getMetrics(index);
+            if (!metrics) {
+                return;
+            }
+            minCenterX = Math.min(minCenterX, metrics.minCenterX);
+            maxCenterX = Math.max(maxCenterX, metrics.maxCenterX);
+            minCenterY = Math.min(minCenterY, metrics.minCenterY);
+            maxCenterY = Math.max(maxCenterY, metrics.maxCenterY);
+        });
+        if (!Number.isFinite(minCenterX) || !Number.isFinite(minCenterY)) {
             return;
         }
-        state.camera.centerX = metrics.centerX;
-        state.camera.centerY = metrics.centerY;
+        state.camera.centerX = clamp(state.camera.centerX, minCenterX, maxCenterX);
+        state.camera.centerY = clamp(state.camera.centerY, minCenterY, maxCenterY);
     }
 
     function applySlotLayout(index) {
@@ -468,8 +635,11 @@
         if (!state.items.length) {
             return;
         }
-        clampCameraFromReference(0);
-        state.items.forEach((item, index) => applySlotLayout(index));
+        clampCameraAcrossSlots();
+        state.items.forEach((item, index) => {
+            applySlotLayout(index);
+            updateSlotChrome(index);
+        });
     }
 
     function queueSync() {
@@ -733,4 +903,10 @@
     });
 
     window.addEventListener("nex-compare:close-request", closeCompare);
+
+    window.nexImageCompare = {
+        open: openCompare,
+        close: closeCompare,
+        state,
+    };
 })();
