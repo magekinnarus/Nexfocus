@@ -1,7 +1,7 @@
 import os
 import re
 import json
-import math
+import itertools
 
 from modules.extra_utils import get_files_from_folder
 from random import Random
@@ -61,36 +61,110 @@ def apply_prompt_preset(prompt_preset, positive):
     return p.replace('{prompt}', positive).splitlines(), n.splitlines(), '{prompt}' in p
 
 
-def get_words(arrays, total_mult, index):
-    if len(arrays) == 1:
-        return [arrays[0].split(',')[index]]
-    else:
-        words = arrays[0].split(',')
-        word = words[index % len(words)]
-        index -= index % len(words)
-        index /= len(words)
-        index = math.floor(index)
-        return [word] + get_words(arrays[1:], math.floor(total_mult / len(words)), index)
+_ARRAY_PATTERN = re.compile(r'\[\[((?:(?!\[\[).)*?)\]\]')
 
 
-def apply_arrays(text, index):
-    arrays = re.findall(r'\[\[(.*?)\]\]', text)
-    if len(arrays) == 0:
-        return text
+def _split_array_choices(inner):
+    parts = inner.split('|') if '|' in inner else inner.split(',')
+    return [part.strip() for part in parts]
 
-    print(f'[Arrays] processing: {text}')
-    mult = 1
-    for arr in arrays:
-        words = arr.split(',')
-        mult *= len(words)
-    
-    index %= mult
-    chosen_words = get_words(arrays, mult, index)
-    
-    i = 0
-    for arr in arrays:
-        text = text.replace(f'[[{arr}]]', chosen_words[i], 1)   
-        i = i+1
-    
+
+def _pick_sentinel(text):
+    for code in range(0xE000, 0xF8FF):
+        ch = chr(code)
+        if ch not in text:
+            return ch
+    return '\x00'
+
+
+def _strip_sentinel(text, s):
+    """Remove blank-choice markers and their redundant separators from one line."""
+    es = re.escape(s)
+    text = re.sub(rf'{es}(?:[ \t]*{es})+', s, text)
+    previous = None
+    while previous != text and s in text:
+        previous = text
+        text = re.sub(rf'[ \t]*,[ \t]*{es}[ \t]*(?=[,)\]])', '', text, count=1)
+        text = re.sub(rf'^[ \t]*{es}[ \t]*,[ \t]*', '', text, count=1)
+        text = re.sub(rf'([(\[])[ \t]*{es}[ \t]*,[ \t]*', r'\1', text, count=1)
+        text = re.sub(rf'[ \t]*,[ \t]*{es}[ \t]*$', '', text, count=1)
+        text = re.sub(rf'^[ \t]*{es}[ \t]*$', '', text, count=1)
+        text = re.sub(rf'{es}(?:[ \t]*{es})+', s, text)
+    while s in text:
+        k = text.index(s)
+        left = text[:k]
+        right = text[k + 1:]
+        spaced = left[-1:] in (' ', '\t') or right[:1] in (' ', '\t')
+        left = left.rstrip(' \t')
+        right = right.lstrip(' \t')
+        if not left or not right or right[0] in ',)]:' or left[-1] in '([':
+            joiner = ''
+        else:
+            joiner = ' ' if spaced else ''
+        text = left + joiner + right
     return text
 
+
+def _expand_texts(texts):
+    """Expand [[...]] arrays across several texts; first array changes fastest."""
+    texts = list(texts)
+    spans = [list(_ARRAY_PATTERN.finditer(t)) for t in texts]
+    if not any(spans):
+        return [tuple(texts)]
+
+    all_matches = [(ti, m) for ti, ms in enumerate(spans) for m in ms]
+    choices = [_split_array_choices(m.group(1)) for _, m in all_matches]
+    sentinels = [_pick_sentinel(t) if ms else '' for t, ms in zip(texts, spans)]
+
+    results = []
+    for combo in itertools.product(*reversed(choices)):
+        combo = combo[::-1]
+        out = []
+        k = 0
+        for ti, text in enumerate(texts):
+            ms = spans[ti]
+            if not ms:
+                out.append(text)
+                continue
+            s = sentinels[ti]
+            pieces = []
+            pos = 0
+            prev_end = None
+            prev_choice = None
+            for m in ms:
+                choice = combo[k]
+                k += 1
+                pieces.append(text[pos:m.start()])
+                if prev_end == m.start() and prev_choice and choice and not choice.startswith(','):
+                    pieces.append(' ')
+                pieces.append(choice if choice else s)
+                pos = m.end()
+                # Keep the last nonblank choice across contiguous blank arrays
+                # so the next surviving array still receives its word separator.
+                prev_choice = choice or (prev_choice if prev_end == m.start() else None)
+                prev_end = m.end()
+            pieces.append(text[pos:])
+            lines = ''.join(pieces).replace('\r\n', '\n').split('\n')
+            kept = []
+            for line in lines:
+                if s in line:
+                    line = _strip_sentinel(line, s)
+                    if not line.strip():
+                        continue
+                kept.append(line)
+            out.append('\n'.join(kept))
+        results.append(tuple(out))
+    return results
+
+
+def expand_prompt_arrays(text):
+    """Expand [[a | b]] / [[a, b]] arrays in one prompt; unchanged without arrays."""
+    text = str(text or '')
+    return [r[0] for r in _expand_texts([text])]
+
+
+def expand_prompt_variants(prompt, negative_prompt=''):
+    """Paired expansion: positive arrays first, then negative; first array fastest."""
+    prompt = str(prompt or '')
+    negative_prompt = str(negative_prompt or '')
+    return _expand_texts([prompt, negative_prompt])

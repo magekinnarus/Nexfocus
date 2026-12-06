@@ -8,7 +8,7 @@ import modules.constants as constants
 import modules.core as core
 from backend import conditioning
 import modules.util as util
-from modules.prompt_presets import apply_prompt_preset, get_random_prompt_preset, apply_arrays, random_prompt_preset_name
+from modules.prompt_presets import apply_prompt_preset, get_random_prompt_preset, random_prompt_preset_name
 from modules.util import safe_str, remove_empty_str, parse_lora_references_from_prompt
 
 # Retained compatibility shim for legacy tests patching preprocessing.pipeline.
@@ -179,7 +179,8 @@ def process_prompt(task_state, base_model_additional_loras, progressbar_callback
         progressbar_callback(task_state, task_state.current_progress, 'Loading models ...')
 
     loras, prompt = parse_lora_references_from_prompt(prompt, task_state.loras,
-                                                       config.default_max_lora_number)
+                                                       config.default_max_lora_number,
+                                                       lora_filenames=config.lora_filenames)
     task_state.loras_processed = loras
 
     if progressbar_callback:
@@ -197,7 +198,7 @@ def process_prompt(task_state, base_model_additional_loras, progressbar_callback
         else:
             task_seed = (task_state.seed + i) % (constants.MAX_SEED + 1)
 
-        task_prompt = apply_arrays(prompt, i)
+        task_prompt = prompt
         task_negative_prompt = negative_prompt
         task_extra_positive_prompts = extra_positive_prompts
         task_extra_negative_prompts = extra_negative_prompts

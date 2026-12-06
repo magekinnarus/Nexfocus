@@ -679,6 +679,9 @@ class DiffusionTaskStage(PipelineStage):
             interrupted_action = None
 
             try:
+                resolved_loras = getattr(task_state, 'loras_processed', None)
+                if resolved_loras is None:
+                    resolved_loras = task_state.loras
                 process_task(
                     task_state,
                     task_dict,
@@ -688,7 +691,7 @@ class DiffusionTaskStage(PipelineStage):
                     context.preparation_steps,
                     task_state.denoising_strength,
                     context.final_scheduler_name,
-                    task_state.loras,
+                    resolved_loras,
                     context.image_input_result.get('controlnet_paths', {}),
                     context.progressbar_callback,
                     context.yield_result_callback,
@@ -1012,6 +1015,10 @@ class UpscaleStage(PipelineStage):
         if context.progressbar_callback is not None:
             context.progressbar_callback(task_state, 100, 'Saving image to system ...')
 
+        resolved_loras = getattr(task_state, 'loras_processed', None)
+        if resolved_loras is None:
+            resolved_loras = task_state.loras
+
         img_paths = save_and_log(
             task_state,
             task_state.height,
@@ -1026,7 +1033,7 @@ class UpscaleStage(PipelineStage):
                 'task_seed': task_state.seed,
             },
             task_state.use_expansion,
-            task_state.loras,
+            resolved_loras,
             workflow='super_upscale' if context.route_id == 'super_upscale' else 'upscale_gan',
         )
         if context.yield_result_callback is not None:

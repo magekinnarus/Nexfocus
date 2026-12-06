@@ -19,6 +19,7 @@ import modules.constants as constants
 import modules.flags as flags
 import modules.gradio_hijack as grh
 import modules.prompt_preset_sorter as prompt_preset_sorter
+from modules.prompt_presets import expand_prompt_variants
 import modules.meta_parser
 from modules.flux_fill_surface import (
     OBJR_ENGINE_FLUX_FILL,
@@ -1498,8 +1499,34 @@ def get_tasks(*args):
             frozen_goals.append(flags.remove_obj)
     task_args['goals'] = frozen_goals
 
-    task = worker.AsyncTask(args=task_args)
-    return [task]
+    # Freeze one seed for the whole click so every variant shares it.
+    seed_value = task_args.get('image_seed')
+    try:
+        seed_ok = constants.MIN_SEED <= int(seed_value) <= constants.MAX_SEED
+    except (TypeError, ValueError):
+        seed_ok = False
+    if not seed_ok:
+        task_args['image_seed'] = refresh_seed(False, str(seed_value))
+
+    variants = expand_prompt_variants(
+        str(task_args.get('prompt', '') or ''),
+        str(task_args.get('negative_prompt', '') or ''),
+    )
+
+    tasks = []
+    for variant_prompt, variant_negative_prompt in variants:
+        variant_args = dict(task_args)
+        variant_args['prompt'] = variant_prompt
+        variant_args['negative_prompt'] = variant_negative_prompt
+        for list_key in ('goals', 'prompt_preset_selections'):
+            if isinstance(variant_args.get(list_key), list):
+                variant_args[list_key] = list(variant_args[list_key])
+        if len(variants) > 1:
+            validation_message = validate_user_correctable_generate_request(variant_args, workflow_selection)
+            if validation_message:
+                return [_invalid_task(validation_message)]
+        tasks.append(worker.AsyncTask(args=variant_args))
+    return tasks
 
 
 def prepare_generate_surface(current_tab):
@@ -1526,25 +1553,34 @@ def enqueue_tasks(tasks, *_legacy_route_inputs):
     import modules.async_worker as worker
     if not isinstance(tasks, list):
         tasks = [tasks]
+    if not tasks:
+        return None
 
-    first_task = tasks[0] if tasks else None
-    if first_task and not first_task.is_valid:
-        message = getattr(first_task, 'validation_message', 'The current request is not ready yet.')
-        print(f'[Nex] {message}')
-        runtime_surface_state.set_idle_notice(message)
-        return first_task
+    first_task = tasks[0]
+    for task in tasks:
+        if not getattr(task, 'is_valid', True):
+            message = getattr(task, 'validation_message', 'The current request is not ready yet.')
+            print(f'[Nex] {message}')
+            runtime_surface_state.set_idle_notice(message)
+            return task
 
     runtime_surface_state.clear_idle_notice()
     for task in tasks:
         worker.async_tasks.append(task)
+
+    notice = f'Queued {len(tasks)} variants' if len(tasks) > 1 else ''
+    if notice:
+        print(f'[Nex] {notice}')
+        gr.Info(notice)
     if worker.get_active_task() is None:
-        runtime_surface_state.set_progress_state(visible=True, number=1, text='Waiting for task to start ...')
+        text = f'{notice}. Waiting for task to start ...' if notice else 'Waiting for task to start ...'
+        runtime_surface_state.set_progress_state(visible=True, number=1, text=text)
     return first_task
 
 
 def enqueue_tasks_with_ui_feedback(tasks):
     first_task = enqueue_tasks(tasks)
-    if first_task and not first_task.is_valid:
+    if first_task and not getattr(first_task, 'is_valid', True):
         return (
             first_task,
             gr.update(visible=True),
