@@ -55,6 +55,7 @@ config.txt
 /.pytest_w03_suite_final2/
 /.pytest_w03_suite_final3/
 /.agent/
+/AGENTS.md
 configs/model_catalogs/user/*.json
 config_old.txt
 /archived/
