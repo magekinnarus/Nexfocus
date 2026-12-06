@@ -4,15 +4,23 @@ import args_manager
 import modules.config
 import html
 import json
+import threading
 import urllib.parse
+from datetime import datetime
+from pathlib import Path
 
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 from modules.flags import OutputFormat
 from modules.meta_parser import MetadataParser, get_exif
-from modules.util import generate_temp_filename
+from modules.image_previews import try_write_preview_for_image
+from modules.util import generate_temp_filename, normalize_output_folder, resolve_output_folder
 
 log_cache = {}
+_log_cache_lock = threading.RLock()
+
+_designated_output_folder_lock = threading.RLock()
+_designated_output_folder: str = ""
 
 CHRONOLOGICAL_LOG_MARKER = '<!--nexfocus-log-order:chronological-->'
 LOG_SPLIT_MARKER = '<!--fooocus-log-split-->'
@@ -38,6 +46,67 @@ def _reverse_legacy_middle_part(middle_part: str) -> str:
     ]
     reversed_blocks = ''.join(block.rstrip('\r\n') + '\n\n' for block in reversed(blocks))
     return prefix + reversed_blocks
+
+
+def _normalize_cache_path(path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def invalidate_log_cache(log_path=None) -> int:
+    """Drop the cached log body for ``log_path`` (or every cached log when None). Returns the count removed."""
+    with _log_cache_lock:
+        if log_path is None:
+            removed = len(log_cache)
+            log_cache.clear()
+            return removed
+        target = _normalize_cache_path(log_path)
+        keys = [key for key in log_cache if _normalize_cache_path(key) == target]
+        for key in keys:
+            log_cache.pop(key, None)
+        return len(keys)
+
+
+def invalidate_log_cache_under(folder_path) -> int:
+    """Drop every cached log located inside ``folder_path`` (used by folder moves/renames)."""
+    base = _normalize_cache_path(folder_path)
+    with _log_cache_lock:
+        keys = []
+        for key in log_cache:
+            candidate = _normalize_cache_path(key)
+            try:
+                if os.path.commonpath([base, candidate]) == base:
+                    keys.append(key)
+            except ValueError:
+                continue
+        for key in keys:
+            log_cache.pop(key, None)
+        return len(keys)
+
+
+def set_designated_output_folder(output_folder=None) -> str:
+    """Record the UI's selected Output Folder ('' means today's date folder). Invalid values raise ValueError and leave the state unchanged."""
+    global _designated_output_folder
+    normalized = normalize_output_folder(output_folder)
+    if normalized:
+        resolve_output_folder(modules.config.path_outputs, normalized)
+    with _designated_output_folder_lock:
+        _designated_output_folder = normalized
+    return normalized
+
+
+def get_designated_output_folder() -> str:
+    with _designated_output_folder_lock:
+        return _designated_output_folder
+
+
+def get_designated_output_dir(outputs_root=None) -> Path:
+    root = outputs_root if outputs_root is not None else modules.config.path_outputs
+    folder = get_designated_output_folder()
+    if folder:
+        resolved = resolve_output_folder(root, folder)
+        if resolved is not None:
+            return Path(resolved[1])
+    return Path(os.path.abspath(root)) / datetime.now().strftime("%Y-%m-%d")
 
 
 def get_current_html_path(output_format=None, output_folder=None):
@@ -95,6 +164,10 @@ def log(
         image.save(local_temp_filename, quality=95, lossless=False, exif=get_exif(parsed_parameters, metadata_parser.get_scheme().value) if metadata_parser else Image.Exif())
     else:
         image.save(local_temp_filename)
+
+    if not use_temp_outputs:
+        # Derived 1024px WebP preview from the in-memory image; never fails generation.
+        try_write_preview_for_image(local_temp_filename, pil_image=image)
 
     if disable_image_log:
         return local_temp_filename
@@ -157,7 +230,8 @@ def log(
     )
     end_part = f"\n{LOG_SPLIT_MARKER}{LATEST_ANCHOR}</body></html>"
 
-    middle_part = log_cache.get(html_name, "")
+    with _log_cache_lock:
+        middle_part = log_cache.get(html_name, "")
 
     if middle_part == "":
         if os.path.exists(html_name):
@@ -202,9 +276,10 @@ def log(
 
     print(f'Image generated with private log at: {html_name}')
 
-    log_cache.pop(html_name, None)
-    log_cache[html_name] = middle_part
-    while len(log_cache) > 100:
-        log_cache.pop(next(iter(log_cache)))
+    with _log_cache_lock:
+        log_cache.pop(html_name, None)
+        log_cache[html_name] = middle_part
+        while len(log_cache) > 100:
+            log_cache.pop(next(iter(log_cache)))
 
     return local_temp_filename

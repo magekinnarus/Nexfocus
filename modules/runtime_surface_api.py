@@ -15,11 +15,13 @@ async def get_runtime_surface_state():
 
 
 @runtime_surface_router.get("/runtime_surface_api/completed_image/{task_id}/{image_index}")
-async def get_runtime_surface_completed_image(task_id: str, image_index: int):
-    image_path = runtime_surface_state.get_completed_image_path(task_id, image_index)
-    if image_path is None:
+async def get_runtime_surface_completed_image(task_id: str, image_index: int, preview: bool = Query(default=False)):
+    resolved_path, is_preview = runtime_surface_state.get_completed_display_image_path(
+        task_id, image_index, prefer_preview=preview
+    )
+    if resolved_path is None:
         raise HTTPException(status_code=404, detail="Completed image not found")
-    return FileResponse(image_path)
+    return FileResponse(resolved_path, headers={"X-Nex-Is-Preview": "1" if is_preview else "0"})
 
 
 @runtime_surface_router.get("/runtime_surface_api/preview_image")

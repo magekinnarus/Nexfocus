@@ -39,7 +39,7 @@ import copy
 from modules.setup_utils import download_preset_models
 from modules.model_manager import default_model_manager
 
-from modules.private_logger import get_current_html_path
+from modules.private_logger import get_current_html_path, set_designated_output_folder
 from modules.ui_gradio_extensions import javascript_html, css_html
 from modules.auth import auth_enabled, check_auth
 from modules.route_intent import normalize_current_tab
@@ -625,6 +625,9 @@ def update_history_link(output_format=None, output_folder=None):
         html_path = get_current_html_path(output_format, output_folder=output_folder)
     except ValueError as exc:
         return gr.update(value=f'<span>Invalid Output Folder: {html.escape(str(exc))}</span>')
+
+    # Track the UI's selected Output Folder so the log library can lock it against edits.
+    set_designated_output_folder(output_folder)
 
     url_path = urllib.parse.quote(html_path.replace('\\', '/'), safe='/:')
     escaped_path = html.escape(url_path, quote=True)

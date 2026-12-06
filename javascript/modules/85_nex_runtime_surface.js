@@ -241,13 +241,16 @@
         }
 
         return `<div class="nex-queue-list">${completed.map((task) => {
-            const thumbs = (task.image_urls || []).map((url) => `
+            const thumbs = (task.image_urls || []).map((fullUrl, index) => {
+                const tileUrl = (Array.isArray(task.preview_urls) && task.preview_urls[index]) || fullUrl;
+                return `
                 <div class="task-thumbnail-wrapper">
-                    <a href="${escapeHtml(url)}" target="_blank" title="Click to view full image">
-                        <img src="${escapeHtml(url)}" style="width: 100%; height: 100%; object-fit: cover;" />
+                    <a href="${escapeHtml(fullUrl)}" target="_blank" title="Click to view full image">
+                        <img src="${escapeHtml(tileUrl)}" loading="lazy" style="width: 100%; height: 100%; object-fit: cover;" />
                     </a>
                 </div>
-            `).join('');
+            `;
+            }).join('');
             const encodedImages = escapeHtml(JSON.stringify(task.images || []));
             return `
                 <div class="nex-queue-item completed-task">

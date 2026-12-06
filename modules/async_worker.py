@@ -210,6 +210,27 @@ def get_active_task():
     with _active_task_mutex:
         return _active_task
 
+
+def get_task_snapshot():
+    """Return (active task, copy of queued tasks) from one critical section.
+
+    Promotion in pop_next_task_as_active() takes the same lock, so a task is
+    always in exactly one of the two views.
+    """
+    with _active_task_mutex:
+        return _active_task, list(async_tasks)
+
+
+def pop_next_task_as_active():
+    """Atomically move the first queued task to the active slot; return it, or None when the queue is empty."""
+    global _active_task
+    with _active_task_mutex:
+        if not async_tasks:
+            return None
+        task = async_tasks.pop(0)
+        _active_task = task
+        return task
+
 def cancel_task(task_id: str) -> bool:
     global async_tasks
     with _active_task_mutex:
@@ -393,9 +414,8 @@ def worker():
     
     while True:
         time.sleep(0.01)
-        if len(async_tasks) > 0:
-            task = async_tasks.pop(0)
-            set_active_task(task)
+        task = pop_next_task_as_active()
+        if task is not None:
             try:
                 handler(task)
                 with resources.memory_phase_scope(

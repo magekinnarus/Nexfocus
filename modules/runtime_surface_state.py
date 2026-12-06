@@ -15,6 +15,12 @@ from modules.flux_fill_surface import (
     normalize_flux_fill_inpaint_route,
     normalize_objr_engine,
 )
+from modules.image_previews import (
+    coerce_preview_bound,
+    resize_pil_image_to_fit,
+    resolve_display_image_path,
+    resolve_preview_target_size,
+)
 from modules.route_intent import resolve_route_intent
 import numpy as np
 from PIL import Image
@@ -53,6 +59,10 @@ def build_file_url(path: str) -> str:
 def build_completed_image_url(task_id: str, image_index: int) -> str:
     safe_task_id = urllib.parse.quote(str(task_id or ""), safe="")
     return f"/runtime_surface_api/completed_image/{safe_task_id}/{int(image_index)}"
+
+
+def build_completed_preview_url(task_id: str, image_index: int) -> str:
+    return f"{build_completed_image_url(task_id, image_index)}?preview=1"
 
 
 def build_preview_image_url(revision: int | None = None) -> str:
@@ -327,33 +337,11 @@ def get_preview_image_path() -> str | None:
 
 
 def _coerce_preview_bound(value) -> int:
-    try:
-        return max(0, int(value or 0))
-    except Exception:
-        return 0
+    return coerce_preview_bound(value)
 
 
 def _resolve_preview_target_size(width: int, height: int, *, max_width: int, max_height: int) -> tuple[int, int]:
-    width = max(1, int(width or 1))
-    height = max(1, int(height or 1))
-    max_width = _coerce_preview_bound(max_width)
-    max_height = _coerce_preview_bound(max_height)
-    if max_width <= 0 and max_height <= 0:
-        return width, height
-
-    scale_candidates = [1.0]
-    if max_width > 0:
-        scale_candidates.append(float(max_width) / float(width))
-    if max_height > 0:
-        scale_candidates.append(float(max_height) / float(height))
-
-    scale = min(scale_candidates)
-    if scale >= 1.0:
-        return width, height
-
-    target_width = max(1, int(round(width * scale)))
-    target_height = max(1, int(round(height * scale)))
-    return target_width, target_height
+    return resolve_preview_target_size(width, height, max_width=max_width, max_height=max_height)
 
 
 def _encode_preview_image_bytes(preview_value, *, max_width: int = 0, max_height: int = 0) -> tuple[bytes | None, str | None]:
@@ -373,15 +361,7 @@ def _encode_preview_image_bytes(preview_value, *, max_width: int = 0, max_height
             return None, None
         preview_image = Image.fromarray(normalized_array, mode=image_mode)
 
-    target_width, target_height = _resolve_preview_target_size(
-        preview_image.width,
-        preview_image.height,
-        max_width=max_width,
-        max_height=max_height,
-    )
-    if (target_width, target_height) != (preview_image.width, preview_image.height):
-        resampling = getattr(Image, "Resampling", Image).LANCZOS
-        preview_image = preview_image.resize((target_width, target_height), resample=resampling)
+    preview_image = resize_pil_image_to_fit(preview_image, max_width=max_width, max_height=max_height)
 
     image_buffer = io.BytesIO()
     preview_image.save(image_buffer, format="PNG")
@@ -558,6 +538,15 @@ def get_completed_image_path(task_id: str, image_index: int) -> str | None:
     return None
 
 
+def get_completed_display_image_path(task_id: str, image_index: int, *, prefer_preview: bool = False) -> tuple[str | None, bool]:
+    full_path = get_completed_image_path(task_id, image_index)
+    if full_path is None:
+        return None, False
+    if prefer_preview:
+        return resolve_display_image_path(full_path, prefer_preview=True)
+    return full_path, False
+
+
 def remove_completed_task(task_id: str) -> bool:
     normalized_task_id = str(task_id or "").strip()
     if not normalized_task_id:
@@ -609,6 +598,10 @@ def get_runtime_snapshot():
                     "images": list(record.images),
                     "image_urls": [
                         build_completed_image_url(record.task_id, image_index)
+                        for image_index, _ in enumerate(record.images)
+                    ],
+                    "preview_urls": [
+                        build_completed_preview_url(record.task_id, image_index)
                         for image_index, _ in enumerate(record.images)
                     ],
                 }
