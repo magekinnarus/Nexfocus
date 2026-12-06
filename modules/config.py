@@ -238,7 +238,34 @@ def resolve_model_taxonomy(name_or_path, root_keys=('checkpoints', 'unet'), fold
     return modules.model_taxonomy.build_resolved_model_taxonomy(source='default')
 
 
-def get_aspect_ratios_for_model(name_or_path, root_keys=('checkpoints', 'unet'), folder_paths=None):
+DANBOORU_TAG_HELP_SUB_ARCHITECTURES = frozenset({
+    modules.model_taxonomy.SUB_ARCHITECTURE_ILLUSTRIOUS,
+    modules.model_taxonomy.SUB_ARCHITECTURE_NOOB,
+    modules.model_taxonomy.SUB_ARCHITECTURE_PONY,
+})
+
+
+def get_tag_help_model_context(base_model_name=None):
+    model_name = base_model_name or default_base_model_name
+    taxonomy = resolve_model_taxonomy(
+        model_name,
+        root_keys=('checkpoints', 'unet'),
+        folder_paths=paths_checkpoints,
+    )
+    supported = (
+        taxonomy.architecture == modules.model_taxonomy.ARCHITECTURE_SDXL
+        and taxonomy.sub_architecture in DANBOORU_TAG_HELP_SUB_ARCHITECTURES
+    )
+    return {
+        'base_model': str(model_name or ''),
+        'architecture': taxonomy.architecture,
+        'sub_architecture': taxonomy.sub_architecture,
+        'supported': bool(supported),
+        'source': taxonomy.source,
+    }
+
+
+def get_aspect_ratios_for_model(name_or_path,root_keys=('checkpoints', 'unet'), folder_paths=None):
     taxonomy = resolve_model_taxonomy(name_or_path, root_keys=root_keys, folder_paths=folder_paths)
     return get_available_aspect_ratios_for_architecture(taxonomy.architecture, taxonomy.sub_architecture)
 
@@ -468,6 +495,7 @@ path_download_manifests = get_dir_or_set_default('path_download_manifests', '../
 path_model_catalogs_preset = get_dir_or_set_default('path_model_catalogs_preset', '../configs/model_catalogs/', make_directory=True)
 path_model_catalogs_user = get_dir_or_set_default('path_model_catalogs_user', '../configs/model_catalogs/user/', make_directory=True)
 path_model_thumbnails = get_dir_or_set_default('path_model_thumbnails', '../thumbnails/', make_directory=True)
+path_tag_data = get_dir_or_set_default('path_tag_data', '../cache/danbooru_tags/', make_directory=True)
 
 # The packaged launcher supplies relocatable, read-only application roots.  Do
 # not persist these roots as user-owned state: a repaired/replaced archive may

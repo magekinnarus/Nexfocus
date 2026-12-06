@@ -23,6 +23,7 @@
     "path_model_catalogs_preset": "/content/drive/MyDrive/Nexfocus/configs/model_catalogs/",
     "path_model_catalogs_user": "/content/drive/MyDrive/Nexfocus/configs/model_catalogs/user/",
     "path_model_thumbnails": "/content/drive/MyDrive/Nexfocus/thumbnails/",
+    "path_tag_data": "/content/drive/MyDrive/Nexfocus/cache/danbooru_tags/",
     "Selected_model": "beretMixReal_v110.safetensors",
     "checkpoint_downloads": {
         "beretMixReal_v110.safetensors": "https://civitai.com/api/download/models/2619644"

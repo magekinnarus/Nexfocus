@@ -83,6 +83,14 @@ with shared.gradio_root:
                         """
                     )
                     model_browser_apply_data = gr.Textbox(value='', visible=True, elem_id='model_browser_apply_data_bridge', elem_classes=['inpaint-hidden-mask-field'], show_label=False, container=False)
+                with gr.Tab(label='Danbooru Tags', id='danbooru_tags_workspace'):
+                    gr.HTML(
+                        """
+<div id="nex-danbooru-tags-panel" class="nex-danbooru-tags-panel">
+  <nex-danbooru-tags id="nex-danbooru-tags"></nex-danbooru-tags>
+</div>
+                        """
+                    )
             gr.HTML('<div id="nex-runtime-status-panel" class="nex-runtime-status-panel"></div>')
             with gr.Row():
                 with gr.Column(scale=17):
@@ -758,6 +766,8 @@ def patched_create_app(*args, **kwargs):
     app.include_router(monitor_router)
     app.include_router(image_router)
     app.include_router(model_router)
+    from modules.tag_help_api import tag_help_router
+    app.include_router(tag_help_router)
     return app
 
 gradio.routes.App.create_app = patched_create_app
