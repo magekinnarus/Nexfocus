@@ -32,8 +32,133 @@
         return Number.isFinite(n) ? n : null;
     }
 
-    /** Stable sort of entries. `sort`: log | model | time | seed | area. `reverse` flips the result. */
-    function sortEntries(entries, sort, reverse) {
+    // ---- keywords: multi-key sort, isolation, pills ----------------------
+
+    /** Lowercase prompt text with weights/brackets unwrapped and `_` read as a space: `((high_angle:1.2))` -> `high angle`. */
+    function normalizePromptForKeywords(text) {
+        let out = String(text == null ? '' : text).toLowerCase().replace(/\\\(/g, '\u0001').replace(/\\\)/g, '\u0002');
+        const weighted = /\(([^()]*?)(?::\s*-?\d+(?:\.\d+)?)?\)/g;
+        const square = /\[([^\[\]]*)\]/g;
+        for (let guard = 0; guard < 50; guard += 1) {
+            const next = out.replace(weighted, '$1').replace(square, '$1');
+            if (next === out) break;
+            out = next;
+        }
+        return out.replace(/\u0001/g, '(').replace(/\u0002/g, ')').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    /** Sort keys from the Keywords box: one key per line (or `;`-separated on one line); `Label:` optional; buckets split on `,`, alternatives on `|`. */
+    function parseKeywordSpec(specText) {
+        let lines = String(specText == null ? '' : specText).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (lines.length === 1 && lines[0].includes(';')) lines = lines[0].split(';').map((l) => l.trim()).filter(Boolean);
+        const keys = [];
+        lines.forEach((line) => {
+            let label = '';
+            let body = line;
+            const colon = line.indexOf(':');
+            const firstSep = line.search(/[,|]/);
+            if (colon >= 0 && (firstSep < 0 || colon < firstSep)) {
+                label = line.slice(0, colon).trim();
+                body = line.slice(colon + 1);
+            }
+            const buckets = [];
+            body.split(',').forEach((chunk) => {
+                const raw = chunk.split('|').map((a) => a.trim()).filter(Boolean);
+                const terms = [];
+                raw.forEach((alt) => { const term = normalizePromptForKeywords(alt); if (term && !terms.includes(term)) terms.push(term); });
+                if (terms.length) buckets.push({ label: raw[0], terms });
+            });
+            if (buckets.length) keys.push({ label: label || 'Key ' + (keys.length + 1), buckets });
+        });
+        keys.forEach((key, index) => { if (!key.label) key.label = 'Key ' + (index + 1); });
+        return keys;
+    }
+
+    const TERM_RE_CACHE = new Map();
+    function termRegex(term) {
+        let re = TERM_RE_CACHE.get(term);
+        if (!re) {
+            re = new RegExp('(?:^|[^a-z0-9])' + term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?=$|[^a-z0-9])');
+            if (TERM_RE_CACHE.size > 2000) TERM_RE_CACHE.clear();
+            TERM_RE_CACHE.set(term, re);
+        }
+        return re;
+    }
+
+    /** Per key: the first bucket (in the user's order) whose term appears as whole words in the entry's prompt. */
+    function matchEntryKeywords(entry, keys) {
+        const text = normalizePromptForKeywords(entry && entry.prompt);
+        const indices = [];
+        const labels = [];
+        (keys || []).forEach((key) => {
+            let at = -1;
+            for (let b = 0; b < key.buckets.length && at < 0; b += 1) {
+                if (key.buckets[b].terms.some((term) => termRegex(term).test(text))) at = b;
+            }
+            indices.push(at);
+            labels.push(at >= 0 ? key.buckets[at].label : '');
+        });
+        const matchedCount = indices.filter((i) => i >= 0).length;
+        return { indices, labels, matchedCount, anyMatched: matchedCount > 0, allMatched: indices.length > 0 && matchedCount === indices.length };
+    }
+
+    /** `Only matched` and the clicked pill, both display-only. `activePill`: {keyIndex, bucketIndex}; keyIndex -1 + bucketIndex -1 = unmatched. */
+    function filterEntriesByKeywords(entries, keys, options) {
+        if (!keys || !keys.length) return entries.slice();
+        const opts = options || {};
+        const match = opts.matcher || ((entry) => matchEntryKeywords(entry, keys));
+        return entries.filter((entry) => {
+            const m = match(entry);
+            if (opts.onlyMatched && !(opts.matchMode === 'any' ? m.anyMatched : m.allMatched)) return false;
+            const pill = opts.activePill;
+            if (pill) {
+                if (pill.keyIndex < 0) return !m.anyMatched;
+                return m.indices[pill.keyIndex] === pill.bucketIndex;
+            }
+            return true;
+        });
+    }
+
+    /** Pill counts for the bar: All, one pill per bucket (per key), and Unmatched. */
+    function keywordPillModel(entries, keys, matcher) {
+        const match = matcher || ((entry) => matchEntryKeywords(entry, keys));
+        const pills = [];
+        keys.forEach((key, keyIndex) => key.buckets.forEach((bucket, bucketIndex) => {
+            pills.push({ keyIndex, bucketIndex, label: (keys.length > 1 ? key.label + ': ' : '') + bucket.label, count: 0 });
+        }));
+        let unmatched = 0;
+        entries.forEach((entry) => {
+            const m = match(entry);
+            if (!m.anyMatched) unmatched += 1;
+            m.indices.forEach((bucketIndex, keyIndex) => {
+                if (bucketIndex >= 0) pills.find((pill) => pill.keyIndex === keyIndex && pill.bucketIndex === bucketIndex).count += 1;
+            });
+        });
+        return { total: entries.length, pills, unmatched };
+    }
+
+    function entryLogFolderSpec(log) {
+        if (!log) return '';
+        if (log.rel_dir) return log.rel_dir;
+        return log.root_id && log.root_id !== 'main' ? log.root_id + '::' : '';
+    }
+
+    /** Stable sort of entries. `sort`: log | model | time | seed | area | keywords. `reverse` flips the result. */
+    function sortEntries(entries, sort, reverse, keys) {
+        if (sort === 'keywords' && keys && keys.length) {
+            const rows = entries.map((entry, index) => ({ entry, index, m: matchEntryKeywords(entry, keys) }));
+            const rank = (i) => (i < 0 ? Infinity : i);
+            rows.sort((a, b) => {
+                for (let k = 0; k < keys.length; k += 1) {
+                    const x = rank(a.m.indices[k]);
+                    const y = rank(b.m.indices[k]);
+                    if (x !== y) return x < y ? -1 : 1;
+                }
+                return a.index - b.index;
+            });
+            const sorted = rows.map((row) => row.entry);
+            return reverse ? sorted.reverse() : sorted;
+        }
         const rows = entries.map((entry, index) => ({ entry, index }));
         const nullsLast = (a, b) => (a === null ? (b === null ? 0 : 1) : (b === null ? -1 : (a < b ? -1 : (a > b ? 1 : 0))));
         const keyOf = {
@@ -53,8 +178,17 @@
         return entries.filter((entry) => entry.resolution_key === resolutionKey);
     }
 
-    /** Group entries. `mode`: none | size | model | source. Returns [{key, label, entries}]. */
-    function groupEntries(entries, mode) {
+    /** Group entries. `mode`: none | size | model | source | keyword (by the first key's bucket). Returns [{key, label, entries}]. */
+    function groupEntries(entries, mode, keys) {
+        if (mode === 'keyword' && keys && keys.length) {
+            const buckets = keys[0].buckets.map((bucket) => ({ key: bucket.label, label: bucket.label, entries: [] }));
+            const rest = { key: '', label: '(unmatched)', entries: [] };
+            entries.forEach((entry) => {
+                const at = matchEntryKeywords(entry, [keys[0]]).indices[0];
+                (at >= 0 ? buckets[at] : rest).entries.push(entry);
+            });
+            return buckets.filter((g) => g.entries.length).concat(rest.entries.length ? [rest] : []);
+        }
         if (mode !== 'size' && mode !== 'model' && mode !== 'source') {
             return [{ key: '', label: '', entries }];
         }
@@ -149,6 +283,7 @@
         module.exports = {
             escapeHtml, dimsText, sortEntries, filterByResolution, groupEntries, effectiveSameScale,
             sameScaleWidth, previewSrc, lockLabel, compareItemFor, backfillTargetFor, rawLogUrl, groupLogsByRoot, computeResolutions,
+            normalizePromptForKeywords, parseKeywordSpec, matchEntryKeywords, filterEntriesByKeywords, keywordPillModel, entryLogFolderSpec,
         };
     }
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -156,6 +291,18 @@
     // ------------------------------------------------------------------
     // Panel
     // ------------------------------------------------------------------
+
+    const HIDDEN_KEY = 'nex-log-panel-hidden-folders';
+    function loadHidden() {
+        try {
+            const raw = window.localStorage && window.localStorage.getItem(HIDDEN_KEY);
+            const list = raw ? JSON.parse(raw) : [];
+            return new Set(Array.isArray(list) ? list.filter((v) => typeof v === 'string') : []);
+        } catch (error) { return new Set(); }
+    }
+    function saveHidden(set) {
+        try { if (window.localStorage) window.localStorage.setItem(HIDDEN_KEY, JSON.stringify(Array.from(set))); } catch (error) { /* display preference only */ }
+    }
 
     const API = '/api/logs';
     const POLL_MS = 500;
@@ -190,7 +337,11 @@
                 layout: 'uniform', size: 220, scale: 30,
                 captions: { model: true, prompt: false, filename: false, source: false },
                 compare: [], notice: '',
+                kw: { open: false, text: '', keys: [], onlyMatched: false, matchMode: 'all', pill: null },
+                unloggedFolders: [], syncPlan: null, fixPlan: null,
+                hidden: loadHidden(), showHidden: false,
             };
+            this._kwCache = null;
             this.pollTimer = null;
             this.noticeTimer = null;
             this._portaling = false;  // true while the element is moved between its tab slot and the full-screen host
@@ -251,11 +402,15 @@
                             <button type="button" class="nlp-btn" data-act="select-all">All</button>
                             <button type="button" class="nlp-btn" data-act="select-none">None</button>
                             <button type="button" class="nlp-btn" data-act="select-missing" title="Check logs whose images lack a preview">Missing Previews</button>
+                            <button type="button" class="nlp-btn" data-act="hide-shown" title="Hide every folder in the list that matches the filter (display only; nothing on disk changes)">Hide Shown</button>
+                            <button type="button" class="nlp-btn" data-act="toggle-hidden" data-role="hidden-btn" title="Show or hide the folders you hid">Hidden (0)</button>
                             <span class="nlp-muted" data-role="checked-count"></span>
                         </div>
                         <button type="button" class="nlp-btn nlp-primary nlp-wide" data-act="backfill-selected" title="Create 1024px previews for checked logs and their folders">Create Previews (Selected)</button>
                         <button type="button" class="nlp-btn nlp-wide" data-act="clean-selected" title="Remove log entries whose image file is gone, from the checked logs (a backup is kept)">Clean Missing (Selected)</button>
                         <div class="nlp-clean" data-role="clean" hidden></div>
+                        <div class="nlp-sync" data-role="sync" hidden></div>
+                        <div class="nlp-fix" data-role="fix" hidden></div>
                         <div class="nlp-backfill" data-role="backfill" hidden></div>
                         <p class="nlp-error" data-role="list-error" hidden></p>
                         <div class="nlp-list" data-role="list"></div>
@@ -266,17 +421,29 @@
                             <label>Sort <select data-role="sort">
                                 <option value="log">Log order</option><option value="model">Model (A–Z)</option>
                                 <option value="time">Time</option><option value="seed">Seed</option><option value="area">Resolution (area)</option>
+                                <option value="keywords">Keywords</option>
                             </select></label>
                             <label class="nlp-check"><input type="checkbox" data-role="reverse"> Reverse</label>
                             <label>Group <select data-role="group">
                                 <option value="none">None</option><option value="size">By Size (W×H)</option>
-                                <option value="model">By Model</option><option value="source">By Source Log</option>
+                                <option value="model">By Model</option><option value="source">By Source Log</option><option value="keyword">By Keyword</option>
                             </select></label>
                             <label>Size <select data-role="resolution"><option value="all">All sizes</option></select></label>
                             <label class="nlp-check" title="Hide entries whose image file is gone (display only; the log is not changed)"><input type="checkbox" data-role="hide-missing"> Hide missing</label>
+                            <button type="button" class="nlp-btn" data-act="toggle-kw" data-role="kw-btn" title="Sort and isolate by keywords in the prompt">Keywords</button>
                             <span class="nlp-spacer"></span>
                             <button type="button" class="nlp-btn" data-act="toggle-sidebar" title="Hide or show the log list">Hide Logs</button>
                             <button type="button" class="nlp-btn" data-act="toggle-fullscreen" title="Fill the browser window (Esc to exit)">Full Screen</button>
+                        </div>
+                        <div class="nlp-kw-panel" data-role="kw-panel" hidden>
+                            <textarea data-role="kw-spec" rows="2" spellcheck="false" placeholder="One sort key per line, e.g. classroom | school, street, station"></textarea>
+                            <div class="nlp-kw-controls">
+                                <button type="button" class="nlp-btn nlp-primary" data-act="kw-apply" title="Apply (Enter in the box; Shift+Enter for a new line)">Apply</button>
+                                <button type="button" class="nlp-btn" data-act="kw-clear">Clear</button>
+                                <label class="nlp-check" title="Hide entries that do not match (display only; the log is not changed)"><input type="checkbox" data-role="kw-only-matched"> Only matched</label>
+                                <select data-role="kw-match-mode" hidden><option value="all">Match all keys</option><option value="any">Match any key</option></select>
+                            </div>
+                            <div class="nlp-kw-pills" data-role="kw-pills"></div>
                         </div>
                         <div class="nlp-toolbar">
                             <label>Layout <select data-role="layout">
@@ -292,6 +459,7 @@
                             <span class="nlp-spacer"></span>
                             <button type="button" class="nlp-btn nlp-primary" data-act="open-compare" data-role="compare-btn" disabled>Compare (0/4)</button>
                             <button type="button" class="nlp-btn" data-act="clear-compare">Clear Compare</button>
+                            <button type="button" class="nlp-btn" data-act="clear-gallery" title="Remove the loaded images from the gallery (logs and files are not changed)">Clear</button>
                             <span class="nlp-badge" data-role="loaded-count"></span>
                         </div>
                         <p class="nlp-notice" data-role="notice"></p>
@@ -303,6 +471,9 @@
             this.renderGallery();
             this.renderAddFolder();
             this.renderClean();
+            this.renderSync();
+            this.renderFix();
+            this.renderKeywordPanel();
         }
 
         syncSizeControl() {
@@ -337,6 +508,8 @@
                 this.state.addFolder.path = target.value;
             } else if (target.matches('[data-role="af-label"]')) {
                 this.state.addFolder.label = target.value;
+            } else if (target.matches('[data-role="kw-spec"]')) {
+                this.state.kw.text = target.value;
             } else if (target.matches('[data-role="size"]')) {
                 const value = Number(target.value);
                 if (this.state.layout === 'same-scale') this.state.scale = value; else this.state.size = value;
@@ -360,6 +533,11 @@
                 return;
             }
             if (role === 'clean-orphans') { if (this.state.cleanPlan) this.state.cleanPlan.orphans = target.checked; return; }
+            if (role === 'sync-no-meta') { this.rerunSync({ includeNoMeta: target.checked }); return; }
+            if (role === 'sync-previews') { if (this.state.syncPlan) this.state.syncPlan.previews = target.checked; return; }
+            if (role === 'sync-target') { this.rerunSync({ targetLog: target.value || null }); return; }
+            if (role === 'kw-only-matched') { this.state.kw.onlyMatched = target.checked; this.afterKeywordChange(); return; }
+            if (role === 'kw-match-mode') { this.state.kw.matchMode = target.value === 'any' ? 'any' : 'all'; this.afterKeywordChange(); return; }
             if (role === 'hide-missing') {
                 this.state.hideMissing = target.checked;
                 this.renderResolutionOptions();
@@ -409,6 +587,11 @@
             else if (act === 'stage') { event.stopPropagation(); this.stageEntry(node); }
             else if (act === 'open-compare') this.openCompare();
             else if (act === 'clear-compare') { this.state.compare = []; this.renderGallery(); }
+            else if (act === 'clear-gallery') {
+                Object.assign(this.state, { entries: [], resolutions: [], loadedLogs: [], compare: [], galleryError: '', resolution: 'all' });
+                this.renderResolutionOptions();
+                this.renderGallery();
+            }
             else if (act === 'toggle-sidebar') this.setSidebarHidden(!this.state.sidebarHidden);
             else if (act === 'toggle-fullscreen') this.setFullscreen(!this.state.fullscreen);
             else if (act === 'toggle-root') this.toggleRoot(node.dataset.root);
@@ -425,6 +608,33 @@
                 if (rels.length) this.startClean(rels); else this.notify('None of the checked logs have missing images.');
             } else if (act === 'clean-confirm') this.confirmClean();
             else if (act === 'clean-cancel' || act === 'clean-close') { this.state.cleanPlan = null; this.renderClean(); }
+            else if (act === 'toggle-kw') { this.state.kw.open = !this.state.kw.open; this.renderKeywordPanel(); }
+            else if (act === 'kw-apply') this.applyKeywords();
+            else if (act === 'kw-clear') this.clearKeywords();
+            else if (act === 'kw-pill') this.clickKeywordPill(node.dataset.keyIndex, node.dataset.bucketIndex);
+            else if (act === 'hide-folder') {
+                const spec = node.dataset.folder || '';
+                this.setFoldersHidden([spec], !this.isHidden(spec));
+            } else if (act === 'hide-shown') this.hideShown();
+            else if (act === 'toggle-hidden') { this.state.showHidden = !this.state.showHidden; this.renderList(); }
+            else if (act === 'load-folder') this.loadLogs(this.state.logs.filter((l) => entryLogFolderSpec(l) === (node.dataset.folder || '')).map((l) => l.rel_log));
+            else if (act === 'backfill-folder') {
+                const first = this.state.logs.find((l) => entryLogFolderSpec(l) === (node.dataset.folder || ''));
+                if (first) this.startBackfill([backfillTargetFor(first)]);
+            } else if (act === 'clean-folder') {
+                const rels = this.state.logs.filter((l) => entryLogFolderSpec(l) === (node.dataset.folder || '') && Number(l.images_missing) > 0).map((l) => l.rel_log);
+                if (rels.length) this.startClean(rels); else this.notify('No log in this folder has missing images.');
+            } else if (act === 'check-folder') {
+                const inFolder = this.state.logs.filter((l) => entryLogFolderSpec(l) === (node.dataset.folder || ''));
+                const all = inFolder.every((l) => this.state.checked.has(l.rel_log));
+                inFolder.forEach((l) => { if (all) this.state.checked.delete(l.rel_log); else this.state.checked.add(l.rel_log); });
+                this.renderList();
+            } else if (act === 'sync-open') this.startSync(node.dataset.folder || '');
+            else if (act === 'sync-confirm') this.confirmSync();
+            else if (act === 'sync-cancel' || act === 'sync-close') { this.state.syncPlan = null; this.renderSync(); }
+            else if (act === 'fix-open') this.startFix([logRel]);
+            else if (act === 'fix-confirm') this.confirmFix();
+            else if (act === 'fix-cancel' || act === 'fix-close') { this.state.fixPlan = null; this.renderFix(); }
         }
 
         // ---- layout: collapsible log list and full-screen portal -----------
@@ -477,6 +687,13 @@
         }
 
         handleKeydown(event) {
+            const box = event.target;
+            if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && box && box.matches && box.matches('[data-role="kw-spec"]') && this.contains(box)) {
+                event.preventDefault();
+                this.state.kw.text = box.value;
+                this.applyKeywords();
+                return;
+            }
             if (event.key !== 'Escape' || !this.state.fullscreen || event.defaultPrevented) return;
             const compare = document.querySelector('#nex-compare-overlay');
             if (compare && !compare.classList.contains('is-hidden')) return;  // the Compare Viewer closes first
@@ -487,10 +704,41 @@
 
         // ---- log list -------------------------------------------------
 
+        isHidden(spec) { return this.state.hidden.has(spec); }
+
         visibleLogs() {
             const needle = this.state.filter.trim().toLowerCase();
-            if (!needle) return this.state.logs;
-            return this.state.logs.filter((log) => [log.display_path, log.rel_log, log.label, log.root_label].some((v) => String(v || '').toLowerCase().includes(needle)));
+            const pool = this.state.showHidden ? this.state.logs : this.state.logs.filter((log) => !this.isHidden(entryLogFolderSpec(log)));
+            if (!needle) return pool;
+            return pool.filter((log) => [log.display_path, log.rel_log, log.label, log.root_label].some((v) => String(v || '').toLowerCase().includes(needle)));
+        }
+
+        setFoldersHidden(specs, hide) {
+            specs.forEach((spec) => { if (hide) this.state.hidden.add(spec); else this.state.hidden.delete(spec); });
+            if (hide) {
+                this.state.checked = new Set(Array.from(this.state.checked).filter((rel) => {
+                    const log = this.state.logs.find((l) => l.rel_log === rel);
+                    return !log || !specs.includes(entryLogFolderSpec(log));
+                }));
+            }
+            saveHidden(this.state.hidden);
+            this.renderList();
+        }
+
+        hideShown() {
+            if (!this.state.filter.trim()) { this.notify('Type part of a folder name in the filter first, then Hide Shown.'); return; }
+            const specs = new Set(this.visibleLogs().map((l) => entryLogFolderSpec(l)));
+            this.bareVisible().forEach((f) => specs.add(f.folder));
+            const fresh = Array.from(specs).filter((spec) => !this.isHidden(spec));
+            if (!fresh.length) { this.notify('Nothing new to hide.'); return; }
+            this.setFoldersHidden(fresh, true);
+            this.notify('Hid ' + fresh.length + ' folder' + (fresh.length === 1 ? '' : 's') + '. Hidden (' + this.state.hidden.size + ') brings them back.');
+        }
+
+        bareVisible() {
+            const needle = this.state.filter.trim().toLowerCase();
+            return (this.state.unloggedFolders || []).filter((f) => (this.state.showHidden || !this.isHidden(f.folder))
+                && (!needle || [f.display_path, f.folder, f.root_label].some((v) => String(v || '').toLowerCase().includes(needle))));
         }
 
         ensureListLoaded() {
@@ -503,6 +751,7 @@
             try {
                 const payload = await api('/list');
                 this.state.logs = payload.logs || [];
+                this.state.unloggedFolders = payload.unlogged_folders || [];
                 this.state.roots = payload.roots || [];
                 this.state.listError = '';
                 this.state.listLoadedAt = Date.now();
@@ -536,8 +785,12 @@
                         : '<span class="nlp-badge is-ok" title="Every image has a fresh preview">previews ok</span>');
                 const goneBadge = gone > 0
                     ? `<span class="nlp-badge is-warn" title="${gone} of this log's ${Number(log.entries_count) || 0} entries point to image files that are missing from disk (deleted or moved)">${gone} missing</span>` : '';
+                const legacyBadge = log.chronological === false
+                    ? '<span class="nlp-badge is-warn" title="Entries are newest-first or out of order; Fix Order rewrites them chronologically (a backup is kept)">legacy order</span>' : '';
+                const folderSpec = entryLogFolderSpec(log);
+                const hid = this.isHidden(folderSpec);
                 return `
-                    <div class="nlp-log">
+                    <div class="nlp-log${hid ? ' is-hidden-item' : ''}">
                         <label class="nlp-log-name" title="${escapeHtml(log.rel_log)}">
                             <input type="checkbox" data-log-check="${escapeHtml(log.rel_log)}"${this.state.checked.has(log.rel_log) ? ' checked' : ''}>
                             <span>${escapeHtml(log.display_path || log.rel_log)}</span>
@@ -547,19 +800,93 @@
                             <span class="nlp-badge">${Number(log.models_count) || 0}m</span>
                             ${previewBadge}
                             ${goneBadge}
+                            ${legacyBadge}
                             ${lock ? `<span class="nlp-badge is-lock" title="${escapeHtml(log.lock.detail)}">${escapeHtml(lock)}</span>` : ''}
                         </div>
                         <div class="nlp-log-actions">
                             <button type="button" class="nlp-mini" data-act="load-log" data-log="${escapeHtml(log.rel_log)}">Load</button>
                             <button type="button" class="nlp-mini" data-act="backfill-log" data-log="${escapeHtml(log.rel_log)}" title="Create previews for this log's folder">Previews</button>
                             ${gone > 0 ? `<button type="button" class="nlp-mini" data-act="clean-log" data-log="${escapeHtml(log.rel_log)}" title="Remove the ${gone} entries whose image is missing (a backup is kept)">Clean</button>` : ''}
+                            ${log.chronological === false ? `<button type="button" class="nlp-mini" data-act="fix-open" data-log="${escapeHtml(log.rel_log)}" title="Rewrite this log in chronological order (a backup is kept)">Fix Order</button>` : ''}
                             <a class="nlp-mini" href="${escapeHtml(rawLogUrl(log.rel_log))}" target="_blank" rel="noopener">Raw</a>
+                            <button type="button" class="nlp-mini" data-act="hide-folder" data-folder="${escapeHtml(folderSpec)}" title="${hid ? 'Show this folder in the list again' : 'Hide this folder (all its logs) from the list; files are not touched'}">${hid ? 'Unhide' : 'Hide'}</button>
+                        </div>
+                    </div>`;
+            };
+            const folderBar = (log, siblings, members) => {
+                const spec = entryLogFolderSpec(log);
+                const unlogged = Number(log.unlogged_images) || 0;
+                const noPreview = Math.max(0, ...members.map((l) => Number(l.previews_missing) || 0));
+                const gone = members.reduce((n, l) => n + (Number(l.images_missing) || 0), 0);
+                const name = (log.rel_dir ? log.rel_dir.split('::').pop() : (log.root_label || 'outputs'));
+                const lock = lockLabel(log.lock);
+                return `
+                    <div class="nlp-folderbar">
+                        <div class="nlp-log-name" title="${escapeHtml(spec || name)}"><span>📁 ${escapeHtml(name)}</span></div>
+                        <div class="nlp-log-badges">
+                            <span class="nlp-badge">${siblings} log${siblings === 1 ? '' : 's'}</span>
+                            ${unlogged > 0 ? `<span class="nlp-badge is-warn" title="${unlogged} image${unlogged === 1 ? '' : 's'} in this folder ${unlogged === 1 ? 'is' : 'are'} not in any log here">${unlogged} unlogged</span>` : ''}
+                            ${noPreview > 0 ? `<span class="nlp-badge is-warn" title="${noPreview} images in this folder have no fresh preview">${noPreview} no preview</span>` : ''}
+                            ${gone > 0 ? `<span class="nlp-badge is-warn" title="${gone} log entries in this folder point to image files that are missing from disk">${gone} missing entries</span>` : ''}
+                            ${lock ? `<span class="nlp-badge is-lock" title="${escapeHtml(log.lock.detail)}">${escapeHtml(lock)}</span>` : ''}
+                        </div>
+                        <div class="nlp-log-actions">
+                            <button type="button" class="nlp-mini" data-act="load-folder" data-folder="${escapeHtml(spec)}" title="Load every log in this folder">Load Folder</button>
+                            <button type="button" class="nlp-mini" data-act="check-folder" data-folder="${escapeHtml(spec)}" title="Check every log in this folder">Check</button>
+                            <button type="button" class="nlp-mini" data-act="hide-folder" data-folder="${escapeHtml(spec)}" title="Hide this folder from the list (files are not touched)">${this.isHidden(spec) ? 'Unhide' : 'Hide'}</button>
+                            ${noPreview > 0 ? `<button type="button" class="nlp-mini" data-act="backfill-folder" data-folder="${escapeHtml(spec)}" title="Create the missing previews for this folder">Previews</button>` : ''}
+                            ${gone > 0 ? `<button type="button" class="nlp-mini" data-act="clean-folder" data-folder="${escapeHtml(spec)}" title="Remove the entries whose image is missing, from every log in this folder (a backup is kept)">Clean Missing</button>` : ''}
+                            ${unlogged > 0 ? `<button type="button" class="nlp-mini" data-act="sync-open" data-folder="${escapeHtml(spec)}" title="Add the ${unlogged} unlogged images to a log from their embedded metadata">Add Unlogged</button>` : ''}
+                        </div>
+                    </div>`;
+            };
+            const rowsHtml = (list, bares) => {
+                const keyOf = (rel) => String(rel || '').split('::').pop();
+                const pending = (bares || []).slice().sort((a, b) => (keyOf(b.folder) < keyOf(a.folder) ? -1 : (keyOf(b.folder) > keyOf(a.folder) ? 1 : 0)));
+                const top = pending.filter((f) => keyOf(f.folder) === '');  // the folder itself: first
+                const rest = pending.filter((f) => keyOf(f.folder) !== '');
+                const counts = new Map();
+                this.state.logs.forEach((l) => { const k = entryLogFolderSpec(l); counts.set(k, (counts.get(k) || 0) + 1); });
+                const seen = new Set();
+                const head = top.map(bareRow).join('');
+                const atRoot = (log) => !keyOf(entryLogFolderSpec(log));
+                const ordered = list.filter(atRoot).concat(list.filter((log) => !atRoot(log)));
+                const body = ordered.map((log) => {
+                    let before = '';
+                    while (!atRoot(log) && rest.length && keyOf(rest[0].folder) > keyOf(log.rel_log)) before += bareRow(rest.shift());
+                    const k = entryLogFolderSpec(log);
+                    let bar = '';
+                    if (!seen.has(k)) {
+                        seen.add(k);
+                        const members = this.state.logs.filter((l) => entryLogFolderSpec(l) === k);
+                        if (members.length > 1 || members.some((l) => Number(l.unlogged_images) > 0 || Number(l.previews_missing) > 0 || Number(l.images_missing) > 0)) bar = folderBar(log, members.length, members);
+                    }
+                    return before + bar + rowHtml(log);
+                }).join('');
+                return head + body + rest.map(bareRow).join('');
+            };
+            const needle = this.state.filter.trim().toLowerCase();
+            const bareFor = (rootId) => this.bareVisible().filter((f) => (f.root_id || 'main') === rootId);
+            const bareRow = (folder) => {
+                const lock = lockLabel(folder.lock);
+                const count = Number(folder.images_count) || 0;
+                const hid = this.isHidden(folder.folder);
+                return `
+                    <div class="nlp-log nlp-bare${hid ? ' is-hidden-item' : ''}">
+                        <div class="nlp-log-name" title="${escapeHtml(folder.folder)}"><span>${escapeHtml(folder.display_path || folder.folder)}</span></div>
+                        <div class="nlp-log-badges">
+                            <span class="nlp-badge is-warn" title="${count} image${count === 1 ? '' : 's'} here, no log">${count} unlogged</span>
+                            ${lock ? `<span class="nlp-badge is-lock" title="${escapeHtml(folder.lock.detail)}">${escapeHtml(lock)}</span>` : ''}
+                        </div>
+                        <div class="nlp-log-actions">
+                            <button type="button" class="nlp-mini" data-act="sync-open" data-folder="${escapeHtml(folder.folder)}" title="Create a log for these images from their embedded metadata">Create Log</button>
+                            <button type="button" class="nlp-mini" data-act="hide-folder" data-folder="${escapeHtml(folder.folder)}" title="${hid ? 'Show this folder again' : 'Hide this folder from the list (files are not touched)'}">${hid ? 'Unhide' : 'Hide'}</button>
                         </div>
                     </div>`;
             };
             let html;
             if (roots.length <= 1) {
-                html = logs.map(rowHtml).join('');
+                html = rowsHtml(logs, bareFor('main'));
             } else {
                 html = groupLogsByRoot(logs, roots).map(({ root, logs: rows }) => {
                     const collapsed = this.state.collapsedRoots.has(root.id);
@@ -572,12 +899,15 @@
                     let body = '';
                     if (!collapsed) {
                         if (root.exists === false || root.conflict) body = `<p class="nlp-error nlp-root-note">${escapeHtml(root.error || 'Folder not found')}</p>`;
-                        else body = rows.map(rowHtml).join('') || `<p class="nlp-muted nlp-root-note">${this.state.filter.trim() ? 'No logs match the filter.' : 'No logs found.'}</p>`;
+                        else body = rowsHtml(rows, bareFor(root.id))
+                            || `<p class="nlp-muted nlp-root-note">${this.state.filter.trim() ? 'No logs match the filter.' : 'No logs found.'}</p>`;
                     }
                     return `<div class="nlp-rootgroup">${head}${body}</div>`;
                 }).join('');
             }
-            this.$('[data-role="list"]').innerHTML = html || `<p class="nlp-muted">${this.state.logs.length ? 'No logs match the filter.' : 'No logs found in the outputs folder.'}</p>`;
+            this.$('[data-role="list"]').innerHTML = html || `<p class="nlp-muted">${this.state.logs.length || (this.state.unloggedFolders || []).length ? 'No logs match the filter.' : 'No logs found in the outputs folder.'}</p>`;
+            const hiddenBtn = this.$('[data-role="hidden-btn"]');
+            if (hiddenBtn) hiddenBtn.textContent = (this.state.showHidden ? 'Hide hidden' : 'Hidden') + ' (' + this.state.hidden.size + ')';
             this.updateCheckedCount();
         }
 
@@ -773,6 +1103,173 @@
             }
         }
 
+        // ---- add unlogged images / create log ---------------------------------
+
+        folderName(spec) {
+            const bare = (this.state.unloggedFolders || []).find((f) => f.folder === spec);
+            if (bare) return bare.display_path || spec;
+            const log = this.state.logs.find((l) => entryLogFolderSpec(l) === spec);
+            return log ? (log.display_path || spec) : (spec || 'outputs');
+        }
+
+        async startSync(folder) {
+            this.state.syncPlan = { folder, targetLog: null, includeNoMeta: false, previews: true, plan: null, busy: true, error: '' };
+            this.renderSync();
+            await this.rerunSync({});
+        }
+
+        async rerunSync(change) {
+            const sp = this.state.syncPlan;
+            if (!sp || sp.done) return;
+            if (change.includeNoMeta !== undefined) sp.includeNoMeta = !!change.includeNoMeta;
+            if (change.targetLog !== undefined) sp.targetLog = change.targetLog;
+            sp.busy = true; sp.error = '';
+            this.renderSync();
+            try {
+                sp.plan = await postJson('/sync-unlogged', { folder: sp.folder, target_log: sp.targetLog, dry_run: true, include_no_metadata: sp.includeNoMeta, create_backup: true });
+            } catch (error) {
+                sp.error = error.message;
+            }
+            sp.busy = false;
+            this.renderSync();
+        }
+
+        renderSync() {
+            const node = this.$('[data-role="sync"]');
+            const sp = this.state.syncPlan;
+            node.hidden = !sp;
+            if (!sp) { node.innerHTML = ''; return; }
+            if (sp.done) {
+                const d = sp.done;
+                node.innerHTML = `
+                    <strong>${d.mode === 'create' ? 'Log created' : 'Log updated'}</strong>
+                    <p class="nlp-muted">Added ${Number(d.to_add) || 0} entr${Number(d.to_add) === 1 ? 'y' : 'ies'} to <code>${escapeHtml(this.logName(d.rel_log) || d.rel_log || '')}</code>${d.backup ? ' · backup <code>' + escapeHtml(d.backup) + '</code>' : ''}.</p>
+                    <div class="nlp-af-actions"><button type="button" class="nlp-btn" data-act="sync-close">Close</button></div>`;
+                return;
+            }
+            const plan = sp.plan;
+            let body = '';
+            if (plan) {
+                const available = plan.available_logs || [];
+                const names = available.map((rel) => rel.split('/').pop());
+                const picker = available.length > 1
+                    ? `<label>Destination <select data-role="sync-target">
+                          <option value=""${!sp.targetLog ? ' selected' : ''}>Choose a log…</option>
+                          ${available.map((rel, i) => `<option value="${escapeHtml(rel)}"${sp.targetLog === rel ? ' selected' : ''}>Add into ${escapeHtml(names[i])}</option>`).join('')}
+                          <option value="__new__"${sp.targetLog === '__new__' ? ' selected' : ''}>Create a new log file</option>
+                       </select></label>` : '';
+                const where = plan.target_log ? plan.target_log.split('/').pop() : '';
+                const modeLine = plan.mode === 'create' ? `Create new <code>${escapeHtml(where || 'log.html')}</code>`
+                    : (plan.mode === 'append' ? `Add into <code>${escapeHtml(where)}</code>` : 'Several logs here: choose where to add');
+                const without = Number(plan.without_metadata) || 0;
+                const skipped = (plan.skipped_files || []).slice(0, 5).map((n) => escapeHtml(n)).join(', ');
+                body = `
+                    <p>${modeLine}</p>
+                    ${picker}
+                    <p class="nlp-muted">${Number(plan.with_metadata) || 0} with metadata${without ? ' · ' + without + ' without metadata' + (!sp.includeNoMeta && skipped ? ' (skipped: ' + skipped + (without > 5 ? ', …' : '') + ')' : '') : ''}</p>
+                    ${without ? `<label class="nlp-check"><input type="checkbox" data-role="sync-no-meta"${sp.includeNoMeta ? ' checked' : ''}> Include ${without} image${without === 1 ? '' : 's'} without metadata (minimal entries)</label>` : ''}
+                    <label class="nlp-check"><input type="checkbox" data-role="sync-previews"${sp.previews ? ' checked' : ''}> Also create previews right after</label>
+                    ${plan.mode === 'append' ? '<p class="nlp-muted">The original log is saved beside it as <code>.bak</code> first. Image files are never touched.</p>' : ''}
+                    ${plan.locked ? `<p class="nlp-warn">In use, cannot change: ${escapeHtml((plan.lock && plan.lock.detail) || '')}</p>` : ''}`;
+            }
+            const can = !!(plan && plan.can_apply && !sp.busy);
+            const label = plan && plan.mode === 'create' ? 'Create log' : 'Add ' + (plan ? Number(plan.to_add) || 0 : 0) + ' entries';
+            node.innerHTML = `
+                <strong>${plan && plan.mode === 'create' ? 'Create log from images' : 'Add unlogged images'}</strong>
+                <p class="nlp-muted nlp-ellipsis" title="${escapeHtml(sp.folder)}">${escapeHtml(this.folderName(sp.folder))}</p>
+                ${sp.busy && !plan ? '<p class="nlp-muted">Checking the images…</p>' : body}
+                ${plan && !plan.to_add && !sp.busy && plan.mode !== 'choose' ? '<p class="nlp-muted">Nothing to add.</p>' : ''}
+                ${sp.error ? `<p class="nlp-error">${escapeHtml(sp.error)}</p>` : ''}
+                <div class="nlp-af-actions">
+                    <button type="button" class="nlp-btn nlp-primary" data-act="sync-confirm"${can ? '' : ' disabled'}>${escapeHtml(label)}</button>
+                    <button type="button" class="nlp-btn" data-act="sync-cancel">Cancel</button>
+                </div>`;
+        }
+
+        async confirmSync() {
+            const sp = this.state.syncPlan;
+            if (!sp || sp.done || sp.busy || !sp.plan || !sp.plan.can_apply) return;
+            sp.busy = true; sp.error = '';
+            this.renderSync();
+            try {
+                const out = await postJson('/sync-unlogged', { folder: sp.folder, target_log: sp.targetLog, dry_run: false, include_no_metadata: sp.includeNoMeta, create_backup: true });
+                sp.busy = false;
+                sp.done = out;
+                this.renderSync();
+                await this.refreshList();
+                if (out.rel_log && this.state.loadedLogs.includes(out.rel_log)) await this.loadLogs(this.state.loadedLogs, true);
+                if (sp.previews && out.rel_log) await this.startBackfill([out.rel_log]);
+            } catch (error) {
+                sp.busy = false; sp.error = error.message;
+                this.renderSync();
+            }
+        }
+
+        // ---- fix chronological order ------------------------------------------
+
+        async startFix(rels) {
+            try {
+                const out = await postJson('/fix-chronological', { logs: rels, dry_run: true });
+                this.state.fixPlan = { results: out.results || [], totals: out.totals || {}, busy: false, error: '' };
+            } catch (error) {
+                this.state.fixPlan = null;
+                this.notify('Could not check the log: ' + error.message);
+            }
+            this.renderFix();
+        }
+
+        renderFix() {
+            const node = this.$('[data-role="fix"]');
+            const plan = this.state.fixPlan;
+            node.hidden = !plan;
+            if (!plan) { node.innerHTML = ''; return; }
+            if (plan.done) {
+                const rows = (plan.done.results || []).filter((r) => r.rewritten);
+                node.innerHTML = `
+                    <strong>Fixed ${rows.length} log${rows.length === 1 ? '' : 's'}</strong>
+                    <ul class="nlp-clean-list">${rows.map((r) => `<li>${escapeHtml(this.logName(r.rel_log))}: ${Number(r.entries_count) || 0} entries in order${r.backup ? ' · backup <code>' + escapeHtml(r.backup) + '</code>' : ''}</li>`).join('') || '<li class="nlp-muted">Nothing needed fixing.</li>'}</ul>
+                    <div class="nlp-af-actions"><button type="button" class="nlp-btn" data-act="fix-close">Close</button></div>`;
+                return;
+            }
+            const results = plan.results || [];
+            const doable = results.filter((r) => r.can_fix);
+            const lines = results.map((r) => {
+                const name = escapeHtml(this.logName(r.rel_log));
+                if (r.locked) return `<li><span class="nlp-warn">${name}: in use, skipped</span> <span class="nlp-muted">${escapeHtml((r.lock && r.lock.detail) || '')}</span></li>`;
+                if (!r.needs_fix) return `<li>${name}: <span class="nlp-muted">already in order</span></li>`;
+                return `<li>${name}: ${Number(r.entries_count) || 0} entries will be put in chronological order</li>`;
+            }).join('');
+            node.innerHTML = `
+                <strong>Fix log order</strong>
+                <ul class="nlp-clean-list">${lines}</ul>
+                <p class="nlp-muted">The original is saved beside the log as <code>.bak</code> first. Images and previews are never touched.</p>
+                ${plan.error ? `<p class="nlp-error">${escapeHtml(plan.error)}</p>` : ''}
+                <div class="nlp-af-actions">
+                    <button type="button" class="nlp-btn nlp-primary" data-act="fix-confirm"${doable.length && !plan.busy ? '' : ' disabled'}>Fix ${doable.length} log${doable.length === 1 ? '' : 's'}</button>
+                    <button type="button" class="nlp-btn" data-act="fix-cancel">Cancel</button>
+                </div>`;
+        }
+
+        async confirmFix() {
+            const plan = this.state.fixPlan;
+            if (!plan || plan.done || plan.busy) return;
+            const targets = (plan.results || []).filter((r) => r.can_fix).map((r) => r.rel_log);
+            if (!targets.length) return;
+            plan.busy = true; plan.error = '';
+            this.renderFix();
+            try {
+                const out = await postJson('/fix-chronological', { logs: targets, dry_run: false, create_backup: true });
+                this.state.fixPlan = { done: out };
+                this.renderFix();
+                await this.refreshList();
+                const fixed = new Set((out.results || []).filter((r) => r.rewritten).map((r) => r.rel_log));
+                if (this.state.loadedLogs.some((rel) => fixed.has(rel))) await this.loadLogs(this.state.loadedLogs, true);
+            } catch (error) {
+                plan.busy = false; plan.error = error.message;
+                this.renderFix();
+            }
+        }
+
         // ---- backfill -------------------------------------------------
 
         async startBackfill(targets) {
@@ -871,12 +1368,100 @@
             this.renderGallery();
         }
 
-        poolEntries() {
+        // ---- keywords --------------------------------------------------
+
+        kwMatch(entry) {
+            const keys = this.state.kw.keys;
+            if (!this._kwCache || this._kwCache.keys !== keys) this._kwCache = { keys, map: new WeakMap() };
+            let m = this._kwCache.map.get(entry);
+            if (!m) { m = matchEntryKeywords(entry, keys); this._kwCache.map.set(entry, m); }
+            return m;
+        }
+
+        applyKeywords() {
+            const kw = this.state.kw;
+            const box = this.$('[data-role="kw-spec"]');
+            if (box) kw.text = box.value;
+            kw.keys = parseKeywordSpec(kw.text);
+            kw.pill = null;
+            if (kw.keys.length && this.state.sort === 'log') {
+                this.state.sort = 'keywords';
+                const select = this.$('[data-role="sort"]');
+                if (select) select.value = 'keywords';
+            }
+            this.afterKeywordChange();
+        }
+
+        clearKeywords() {
+            const kw = this.state.kw;
+            Object.assign(kw, { text: '', keys: [], pill: null, onlyMatched: false });
+            const box = this.$('[data-role="kw-spec"]');
+            if (box) box.value = '';
+            if (this.state.sort === 'keywords') {
+                this.state.sort = 'log';
+                const select = this.$('[data-role="sort"]');
+                if (select) select.value = 'log';
+            }
+            this.afterKeywordChange();
+        }
+
+        clickKeywordPill(keyIndex, bucketIndex) {
+            const kw = this.state.kw;
+            if (keyIndex === undefined || keyIndex === '' || keyIndex === null) { kw.pill = null; this.afterKeywordChange(); return; }
+            const pill = { keyIndex: Number(keyIndex), bucketIndex: Number(bucketIndex) };
+            kw.pill = kw.pill && kw.pill.keyIndex === pill.keyIndex && kw.pill.bucketIndex === pill.bucketIndex ? null : pill;
+            this.afterKeywordChange();
+        }
+
+        afterKeywordChange() {
+            this.renderKeywordPanel();
+            const keys = this.resolutionBuckets().map((r) => r.key);
+            if (this.state.resolution !== 'all' && !keys.includes(this.state.resolution)) this.state.resolution = 'all';
+            this.renderResolutionOptions();
+            this.renderGallery();
+        }
+
+        renderKeywordPanel() {
+            const kw = this.state.kw;
+            const panel = this.$('[data-role="kw-panel"]');
+            if (!panel) return;
+            panel.hidden = !kw.open;
+            const button = this.$('[data-role="kw-btn"]');
+            if (button) button.textContent = kw.keys.length ? 'Keywords (' + kw.keys.length + ')' : 'Keywords';
+            const mode = this.$('[data-role="kw-match-mode"]');
+            if (mode) { mode.hidden = kw.keys.length < 2; mode.value = kw.matchMode; }
+            const only = this.$('[data-role="kw-only-matched"]');
+            if (only) only.checked = kw.onlyMatched;
+            const bar = this.$('[data-role="kw-pills"]');
+            if (!bar) return;
+            if (!kw.keys.length || !this.state.entries.length) { bar.innerHTML = ''; return; }
+            const model = keywordPillModel(this.keywordPool(), kw.keys, (entry) => this.kwMatch(entry));
+            const active = (keyIndex, bucketIndex) => !!kw.pill && kw.pill.keyIndex === keyIndex && kw.pill.bucketIndex === bucketIndex;
+            const pill = (label, count, keyIndex, bucketIndex, on) => `<button type="button" class="nlp-kw-pill${on ? ' is-active' : ''}" data-act="kw-pill" data-key-index="${keyIndex}" data-bucket-index="${bucketIndex}">${escapeHtml(label)} (${count})</button>`;
+            bar.innerHTML = [pill('All', model.total, '', '', !kw.pill)]
+                .concat(model.pills.map((p) => pill(p.label, p.count, p.keyIndex, p.bucketIndex, active(p.keyIndex, p.bucketIndex))))
+                .concat(kw.onlyMatched ? [] : [pill('Unmatched', model.unmatched, -1, -1, active(-1, -1))]).join('');
+        }
+
+        basePool() {
             return this.state.hideMissing ? this.state.entries.filter((entry) => entry.image_exists !== false && entry.preview_url) : this.state.entries;
         }
 
+        /** Hide missing + Only matched, without the clicked pill: what the pill counts describe. */
+        keywordPool() {
+            const kw = this.state.kw;
+            if (!kw.keys.length) return this.basePool();
+            return filterEntriesByKeywords(this.basePool(), kw.keys, { onlyMatched: kw.onlyMatched, matchMode: kw.matchMode, matcher: (e) => this.kwMatch(e) });
+        }
+
+        poolEntries() {
+            const kw = this.state.kw;
+            if (!kw.keys.length) return this.basePool();
+            return filterEntriesByKeywords(this.basePool(), kw.keys, { onlyMatched: kw.onlyMatched, matchMode: kw.matchMode, activePill: kw.pill, matcher: (e) => this.kwMatch(e) });
+        }
+
         resolutionBuckets() {
-            return this.state.hideMissing ? computeResolutions(this.poolEntries()) : this.state.resolutions;
+            return this.state.hideMissing || this.state.kw.keys.length ? computeResolutions(this.poolEntries()) : this.state.resolutions;
         }
 
         renderResolutionOptions() {
@@ -888,7 +1473,7 @@
         }
 
         visibleEntries() {
-            return sortEntries(filterByResolution(this.poolEntries(), this.state.resolution), this.state.sort, this.state.reverse);
+            return sortEntries(filterByResolution(this.poolEntries(), this.state.resolution), this.state.sort, this.state.reverse, this.state.kw.keys);
         }
 
         applyGalleryStyle() {
@@ -910,6 +1495,10 @@
                 mediaStyle = posInt(entry.width) && posInt(entry.height) ? `aspect-ratio:${posInt(entry.width)} / ${posInt(entry.height)}` : 'aspect-ratio:1 / 1';
             }
             const caps = [];
+            if (s.kw.keys.length) {
+                const tags = this.kwMatch(entry).labels.filter(Boolean);
+                if (tags.length) caps.push(`<div class="nlp-kw-tags">${tags.map((t) => `<span class="nlp-kw-tag">${escapeHtml(t)}</span>`).join('')}</div>`);
+            }
             if (s.captions.model && entry.model) caps.push(`<div class="nlp-cap nlp-cap-model">${escapeHtml(entry.model)}</div>`);
             if (s.captions.prompt && entry.prompt) caps.push(`<div class="nlp-cap nlp-cap-prompt" title="${escapeHtml(entry.prompt)}">${escapeHtml(entry.prompt)}</div>`);
             if (s.captions.filename) caps.push(`<div class="nlp-cap">${escapeHtml(entry.filename)}</div>`);
@@ -946,17 +1535,20 @@
             if (s.loading) html = '<p class="nlp-muted">Loading logs…</p>';
             else if (s.galleryError) html = `<p class="nlp-error">${escapeHtml(s.galleryError)}</p>`;
             else if (!s.entries.length) html = '<p class="nlp-muted">Check one or more logs, then press Load Checked Logs.</p>';
-            else if (!entries.length) html = `<p class="nlp-muted">${s.hideMissing && !this.poolEntries().length ? 'Every image in these logs is missing.' : 'No images match the size filter.'}</p>`;
+            else if (!entries.length) html = `<p class="nlp-muted">${s.hideMissing && !this.basePool().length ? 'Every image in these logs is missing.' : (this.poolEntries().length ? 'No images match the size filter.' : 'No images match the keywords.')}</p>`;
             else {
-                html = groupEntries(entries, s.group).map((group) => `
+                html = groupEntries(entries, s.group, s.kw.keys).map((group) => `
                     ${group.label ? `<h4 class="nlp-group-title">${escapeHtml(group.label)} <span class="nlp-muted">${group.entries.length}</span></h4>` : ''}
                     <div class="nlp-cards">${group.entries.map((entry) => this.cardHtml(entry, { scale })).join('')}</div>`).join('');
             }
             gallery.innerHTML = html;
             const count = this.$('[data-role="loaded-count"]');
             const pool = this.poolEntries().length;
-            const hidden = s.entries.length - pool;
-            count.textContent = s.entries.length ? entries.length + ' / ' + pool + ' images · ' + s.loadedLogs.length + ' logs' + (hidden > 0 ? ' · ' + hidden + ' missing hidden' : '') : '';
+            const base = this.basePool().length;
+            const hidden = s.entries.length - base;
+            const filtered = base - pool;
+            count.textContent = s.entries.length ? entries.length + ' / ' + pool + ' images · ' + s.loadedLogs.length + ' logs' + (hidden > 0 ? ' · ' + hidden + ' missing hidden' : '') + (filtered > 0 ? ' · ' + filtered + ' filtered' : '') : '';
+            this.renderKeywordPanel();
             const button = this.$('[data-role="compare-btn"]');
             button.textContent = 'Compare (' + s.compare.length + '/' + MAX_COMPARE + ')';
             button.disabled = s.compare.length === 0;

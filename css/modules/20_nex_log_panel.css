@@ -184,11 +184,11 @@ nex-log-panel button.nlp-root-x:hover { color: #ff9f7a !important; border-color:
 .nlp-caret { color: #ecaf5c; }
 .nlp-root-note { margin: 0 0 0 6px; }
 
-.nlp-addfolder, .nlp-clean {
+.nlp-addfolder, .nlp-clean, .nlp-sync, .nlp-fix {
   display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px;
   border: 1px solid rgba(236, 175, 92, 0.35); background: rgba(10, 15, 28, 0.75);
 }
-.nlp-addfolder[hidden], .nlp-clean[hidden] { display: none; }
+.nlp-addfolder[hidden], .nlp-clean[hidden], .nlp-sync[hidden], .nlp-fix[hidden], .nlp-kw-panel[hidden] { display: none; }
 .nlp-addfolder input[type="text"] { flex: none; width: 100%; box-sizing: border-box; }
 .nlp-af-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .nlp-browse { display: flex; flex-direction: column; gap: 6px; }
@@ -205,4 +205,48 @@ nex-log-panel button.nlp-browse-dir:hover { background: rgba(236, 175, 92, 0.14)
 /* clean missing: dry-run confirmation */
 .nlp-clean-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .nlp-warn { color: #ecaf5c; }
-.nlp-clean code { background: rgba(120, 132, 160, 0.18); padding: 0 5px; border-radius: 4px; color: #e6edfb; }
+.nlp-clean code, .nlp-sync code, .nlp-fix code { background: rgba(120, 132, 160, 0.18); padding: 0 5px; border-radius: 4px; color: #e6edfb; }
+
+/* add unlogged / create log and fix order: same look as the clean panel */
+.nlp-sync p, .nlp-fix p { margin: 0; }
+.nlp-sync label { display: flex; flex-direction: column; gap: 4px; }
+.nlp-sync label.nlp-check { flex-direction: row; align-items: center; }
+.nlp-bare { border-style: dashed; }
+
+/* keywords: sort keys, Only matched, clickable pills */
+.nlp-kw-panel {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px;
+  border: 1px solid rgba(236, 175, 92, 0.35); background: rgba(10, 15, 28, 0.75);
+}
+nex-log-panel textarea[data-role="kw-spec"] {
+  width: 100%; box-sizing: border-box; min-height: 44px; resize: vertical; padding: 6px 10px; border-radius: 8px;
+  border: 1px solid rgba(120, 132, 160, 0.35) !important; background: rgba(8, 12, 24, 0.95) !important;
+  color: #e6edfb !important; -webkit-text-fill-color: #e6edfb; caret-color: #ecaf5c; box-shadow: none !important; font: inherit;
+}
+nex-log-panel textarea[data-role="kw-spec"]::placeholder { color: rgba(190, 200, 225, 0.5) !important; -webkit-text-fill-color: rgba(190, 200, 225, 0.5); }
+nex-log-panel textarea[data-role="kw-spec"]:focus { border-color: #ecaf5c !important; outline: none; }
+.nlp-kw-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.nlp-kw-controls[hidden], .nlp-kw-controls select[hidden] { display: none; }
+.nlp-kw-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+.nlp-kw-pills:empty { display: none; }
+nex-log-panel button.nlp-kw-pill {
+  padding: 2px 10px !important; font-size: 11px !important; border-radius: 999px !important; cursor: pointer !important;
+  background: transparent !important; color: rgba(190, 200, 225, 0.9) !important; border: 1px solid rgba(120, 132, 160, 0.4) !important;
+  box-shadow: none !important; line-height: 1.4 !important; font-weight: 500 !important;
+}
+nex-log-panel button.nlp-kw-pill:hover { border-color: #ecaf5c !important; }
+nex-log-panel button.nlp-kw-pill.is-active { background: #ecaf5c !important; color: #1a1408 !important; border-color: #ecaf5c !important; font-weight: 700 !important; }
+.nlp-kw-tags { display: flex; flex-wrap: wrap; gap: 3px; }
+.nlp-kw-tag {
+  padding: 0 7px; border-radius: 999px; font-size: 10px; color: #ecaf5c; border: 1px solid rgba(236, 175, 92, 0.45);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* folder bar: operations on all logs of one folder */
+.nlp-folderbar {
+  display: flex; flex-direction: column; gap: 6px; padding: 7px 10px; border-radius: 10px; min-width: 0;
+  border: 1px solid rgba(236, 175, 92, 0.35); background: rgba(236, 175, 92, 0.06);
+}
+
+/* hidden folders (shown on request) */
+.nlp-log.is-hidden-item { opacity: 0.5; border-style: dotted; }

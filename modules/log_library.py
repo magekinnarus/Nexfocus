@@ -13,7 +13,9 @@ both chronological and legacy newest-first ``log.html`` files and custom
 
 from __future__ import annotations
 
+import ast
 import html
+import json
 import os
 import re
 import threading
@@ -614,15 +616,45 @@ def _preview_counts(entries: list[LogEntry], cache: _FolderPreviewCache) -> tupl
     return present, fresh, present - fresh
 
 
-def discover_logs(outputs_root, *, lock_resolver=None) -> list[dict]:
-    """Find Nexfocus logs under ``outputs_root`` (newest folders first) with counts and lock state."""
+def _walk_root(root_real: str):
+    """One ``os.walk`` pass: ``(html_paths, image_dirs)`` with the same pruning as ``_iter_log_files``.
+
+    ``image_dirs`` maps each directory that directly holds image-named files to those names, so logless image folders
+    cost no second walk (Colab / Drive).
+    """
+    root_cmp = os.path.normcase(root_real)
+    htmls: list[str] = []
+    image_dirs: dict[str, list[str]] = {}
+    for dirpath, dirnames, filenames in os.walk(root_real):
+        kept = []
+        for name in dirnames:
+            if is_excluded_subdir_name(name):
+                continue
+            full = os.path.join(dirpath, name)
+            if _is_link_like(full) and not _is_inside_or_equal(root_cmp, _norm(full)):
+                continue
+            kept.append(name)
+        dirnames[:] = sorted(kept)
+        names = sorted(filenames)
+        for name in names:
+            if name.lower().endswith(".html") and name.lower() != "index.html":
+                htmls.append(os.path.join(dirpath, name))
+        images = [n for n in names if os.path.splitext(n)[1].lower() in IMAGE_EXTENSIONS]
+        if images:
+            image_dirs[dirpath] = images
+    return htmls, image_dirs
+
+
+def _discover_all(outputs_root, lock_resolver=None, *, with_unlogged: bool = True) -> tuple[list[dict], list[dict]]:
     root_real = os.path.realpath(str(outputs_root))
     root_path = Path(root_real)
+    root_cmp = os.path.normcase(root_real)
     resolver = _make_lock_resolver(outputs_root, lock_resolver)
 
     cache = _FolderPreviewCache(root_real)
     found = []
-    for html_path in _iter_log_files(root_real):
+    html_paths, image_dirs = _walk_root(root_real)
+    for html_path in html_paths:
         path = Path(html_path)
         try:
             text = _read_text(path)
@@ -637,12 +669,46 @@ def discover_logs(outputs_root, *, lock_resolver=None) -> list[dict]:
     for path, *_ in found:
         per_dir[os.path.normcase(str(path.parent))] = per_dir.get(os.path.normcase(str(path.parent)), 0) + 1
 
-    results = []
+    folder_cmps: dict[str, str] = {}
+    referenced: dict[str, set[str]] = {}  # folder -> normcased names of images some log in that folder shows
+    folder_dir: dict[str, str] = {}
+    counted = []
     for path, label, is_marked, entries in found:
+        folder_key = os.path.normcase(str(path.parent))
+        folder_dir.setdefault(folder_key, str(path.parent))
+        names = referenced.setdefault(folder_key, set())
+        info = cache._folder(str(path.parent))
+        folder_cmp = info["cmp"] if info else folder_key
+        folder_cmps[folder_key] = folder_cmp
+        present = fresh = 0
+        for entry in entries:
+            image_path, exists, is_fresh = cache.resolve(entry)
+            if not exists:
+                continue
+            present += 1
+            if is_fresh:
+                fresh += 1
+            if image_path is not None and os.path.normcase(str(image_path.parent)) == folder_cmp:
+                names.add(os.path.normcase(image_path.name))
+        counted.append((path, label, is_marked, entries, present, fresh))
+
+    unlogged_by_folder: dict[str, int] = {}
+    for folder_key, names in referenced.items():
+        info = cache._folder(folder_dir[folder_key])  # already scanned above: no extra realpath or scandir
+        count = 0
+        if info:
+            for exact, is_link, is_file in info["files"].values():
+                if (not is_link and is_file and os.path.splitext(exact)[1].lower() in IMAGE_EXTENSIONS
+                        and os.path.normcase(exact) not in names):
+                    count += 1
+        unlogged_by_folder[folder_key] = count
+
+    results = []
+    for path, label, is_marked, entries, present, fresh in counted:
         rel_log = _rel_posix(root_real, path)
         rel_dir = _rel_posix(root_real, path.parent)
-        sole = path.name.lower() == "log.html" and per_dir[os.path.normcase(str(path.parent))] == 1
-        present, fresh, missing = _preview_counts(entries, cache)
+        folder_key = os.path.normcase(str(path.parent))
+        sole = path.name.lower() == "log.html" and per_dir[folder_key] == 1
         models = {model for model in (entry.field("Base Model") for entry in entries) if model}
         results.append(
             {
@@ -656,12 +722,61 @@ def discover_logs(outputs_root, *, lock_resolver=None) -> list[dict]:
                 "images_present": present,
                 "images_missing": len(entries) - present,
                 "previews_fresh": fresh,
-                "previews_missing": missing,
+                "previews_missing": present - fresh,
+                "unlogged_images": unlogged_by_folder.get(folder_key, 0),
                 "lock": resolver(path.parent),
             }
         )
     results.sort(key=lambda item: item["rel_log"], reverse=True)
-    return results
+
+    unlogged: list[dict] = []
+    if not with_unlogged:
+        return results, unlogged
+    logged_dirs = set(folder_cmps.values())
+    seen: set[str] = set()
+    for dirpath, names in image_dirs.items():
+        if os.path.normcase(dirpath) in folder_cmps:  # a folder that holds a log: no realpath needed
+            continue
+        dir_real = os.path.realpath(dirpath)
+        dir_cmp = os.path.normcase(dir_real)
+        if dir_cmp in logged_dirs or dir_cmp in seen or not _is_inside_or_equal(root_cmp, dir_cmp):
+            continue
+        if _has_excluded_component(root_real, os.path.join(dir_real, "_")):
+            continue
+        seen.add(dir_cmp)
+        count = 0
+        for name in names:
+            full = os.path.join(dir_real, name)
+            if not os.path.islink(full) and os.path.isfile(full):
+                count += 1
+        if not count:
+            continue
+        rel_dir = _rel_posix(root_real, dir_real)
+        unlogged.append(
+            {
+                "rel_dir": "" if rel_dir == "." else rel_dir,
+                "display_path": rel_dir if rel_dir != "." else (Path(root_real).name or "outputs"),
+                "images_count": count,
+                "lock": resolver(Path(dir_real)),
+            }
+        )
+    unlogged.sort(key=lambda item: item["rel_dir"], reverse=True)
+    return results, unlogged
+
+
+def discover_logs(outputs_root, *, lock_resolver=None) -> list[dict]:
+    """Find Nexfocus logs under ``outputs_root`` (newest folders first) with counts and lock state."""
+    return _discover_all(outputs_root, lock_resolver, with_unlogged=False)[0]
+
+
+def discover_logs_and_unlogged(outputs_root, *, lock_resolver=None) -> tuple[list[dict], list[dict]]:
+    """``(logs, unlogged_folders)`` from a single walk of the root."""
+    return _discover_all(outputs_root, lock_resolver)
+
+
+def discover_unlogged_folders(outputs_root, *, lock_resolver=None) -> list[dict]:
+    """Image folders that hold no Nexfocus log, with how many regular images each holds."""
+    return _discover_all(outputs_root, lock_resolver)[1]
 
 
 def read_log_entries(outputs_root, rel_log: str, *, preserve_order: bool = True, probe_headers: bool = True, lock_resolver=None) -> dict:
@@ -915,6 +1030,454 @@ def clean_missing_entries(outputs_root, rel_log: str, *, dry_run: bool = True, c
                 result["orphan_previews_removed"] += 1
             except OSError:
                 continue
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Embedded image metadata (import-cheap: PIL + stdlib only) and unlogged-image sync
+# ---------------------------------------------------------------------------
+
+_A1111_SETTING_RE = re.compile(r"\s*([A-Za-z][A-Za-z0-9 _/-]*?):\s*((?:\"[^\"]*\"|[^,])*)(?:,|$)")
+
+
+def _decode_exif_user_text(value) -> str | None:
+    """Text of an EXIF UserComment/MakerNote value (``UNICODE\\0``/``ASCII\\0`` prefixed or plain)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.replace("\x00", "") or None
+    if not isinstance(value, (bytes, bytearray)):
+        return None
+    data = bytes(value)
+    text = None
+    head = data[:8]
+    if head.startswith(b"UNICODE"):
+        body = data[8:]
+        for encoding in (("utf-16-be", "utf-16-le") if body[:1] == b"\x00" else ("utf-16-le", "utf-16-be")):
+            try:
+                text = body.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+    elif head.startswith((b"ASCII", b"JIS")):
+        text = data[8:].decode("utf-8", errors="replace")
+    if text is None:
+        for encoding in ("utf-8", "utf-16"):
+            try:
+                text = data.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+    if text is None:
+        text = data.decode("latin-1")
+    return text.replace("\x00", "").strip() or None
+
+
+def _first_value(record: dict, *keys):
+    for key in keys:
+        value = record.get(key)
+        if value is not None and str(value) not in ("", "None"):
+            return value
+    return None
+
+
+def _json_rows(record: dict) -> list[tuple[str, str]]:
+    """Fooocus/Nexfocus v1 or v2 JSON as ordered ``(Label, value)`` rows in the labels ``private_logger`` writes."""
+    rows: list[tuple[str, str]] = []
+
+    def add(label, *keys, fmt=None):
+        value = _first_value(record, *keys)
+        if value is None:
+            return
+        if isinstance(value, (list, tuple)):
+            value = fmt(value) if fmt else ", ".join(str(v) for v in value)
+        rows.append((label, str(value)))
+
+    add("Prompt", "prompt", "Prompt", "inpaint_prompt", "outpaint_prompt")
+    add("Negative Prompt", "negative_prompt", "Negative Prompt")
+    add("Prompt Presets", "prompt_presets", "Prompt Presets", "styles", "Styles")
+    add("Base Model", "base_model", "Base Model")
+    add("VAE", "vae", "VAE")
+    add("Sampler", "sampler", "Sampler")
+    add("Scheduler", "scheduler", "Scheduler")
+    add("Steps", "steps", "Steps")
+    add("Guidance Scale", "cfg_scale", "guidance_scale", "Guidance Scale")
+    add("Sharpness", "sharpness", "Sharpness")
+    add("CLIP Skip", "clip_skip", "CLIP Skip")
+    add("Seed", "seed", "Seed", "task_seed")
+    add("Resolution", "resolution", "Resolution")
+    add("Workflow", "workflow", "Workflow")
+    loras = record.get("loras")
+    index = 0
+    if isinstance(loras, list):
+        for item in loras:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                index += 1
+                rows.append((f"LoRA {index}", f"{item[0]} : {item[1]}"))
+    else:
+        for n in range(1, 10):
+            value = record.get(f"lora_combined_{n}") or record.get(f"LoRA {n}")
+            if value and str(value) != "None":
+                index += 1
+                rows.append((f"LoRA {index}", str(value)))
+    rows.append(("Metadata Scheme", str(record.get("metadata_scheme") or record.get("fooocus_scheme") or "fooocus_nex")))
+    add("Version", "version", "Version")
+    return rows
+
+
+def _a1111_rows(text: str) -> list[tuple[str, str]] | None:
+    lines = text.strip().splitlines()
+    settings_at = None
+    for i in range(len(lines) - 1, -1, -1):
+        if re.match(r"\s*Steps:\s*\d+", lines[i]):
+            settings_at = i
+            break
+    if settings_at is None:
+        return None
+    prompt_lines, negative_lines, in_negative = [], [], False
+    for line in lines[:settings_at]:
+        if line.startswith("Negative prompt:"):
+            in_negative = True
+            negative_lines.append(line[len("Negative prompt:"):].strip())
+        elif in_negative:
+            negative_lines.append(line)
+        else:
+            prompt_lines.append(line)
+    settings = {m.group(1).strip().lower(): m.group(2).strip().strip('"')
+                for m in _A1111_SETTING_RE.finditer(lines[settings_at])}
+    rows = [("Prompt", "\n".join(prompt_lines).strip())]
+    if negative_lines:
+        rows.append(("Negative Prompt", "\n".join(negative_lines).strip()))
+    for label, key in (("Base Model", "model"), ("Sampler", "sampler"), ("Scheduler", "schedule type"),
+                       ("Steps", "steps"), ("Guidance Scale", "cfg scale"), ("Seed", "seed"), ("Resolution", "size")):
+        if settings.get(key):
+            rows.append((label, settings[key].replace("x", "*") if key == "size" else settings[key]))
+    rows.append(("Metadata Scheme", "a1111"))
+    return rows
+
+
+def read_embedded_image_metadata(image_path) -> tuple[dict | None, tuple[int | None, int | None]]:
+    """``(record, (width, height))`` for one image, read in a single open.
+
+    ``record`` is ``{"rows": [(label, value), ...], "raw": str}`` or None when nothing readable is embedded. Never raises:
+    an unreadable or corrupt image gives ``(None, (None, None))``. Imports nothing heavier than PIL.
+    """
+    width = height = None
+    try:
+        with open(image_path, "rb") as handle, Image.open(handle) as img:
+            width, height = int(img.size[0]), int(img.size[1])
+            parameters = (img.info or {}).get("parameters")
+            scheme = (img.info or {}).get("fooocus_scheme")
+            if parameters is None:
+                try:
+                    exif = img.getexif()
+                except Exception:
+                    exif = None
+                if exif:
+                    parameters = _decode_exif_user_text(exif.get(0x9286))
+                    if scheme is None:
+                        scheme = _decode_exif_user_text(exif.get(0x927C))
+    except Exception:
+        return None, (width, height)
+    if isinstance(parameters, bytes):
+        parameters = _decode_exif_user_text(parameters)
+    if not isinstance(parameters, str) or not parameters.strip():
+        return None, (width, height)
+    try:
+        record = json.loads(parameters)
+    except (ValueError, RecursionError):
+        try:
+            record = ast.literal_eval(parameters) if parameters.lstrip().startswith("{") else None
+        except (ValueError, SyntaxError, RecursionError):
+            record = None
+    if isinstance(record, dict):
+        if scheme and "metadata_scheme" not in record:
+            record = dict(record, metadata_scheme=str(scheme))
+        try:
+            rows = _json_rows(record)
+        except RecursionError:
+            return None, (width, height)
+        if len(rows) > 1:
+            return {"rows": rows, "raw": parameters}, (width, height)
+        return None, (width, height)
+    rows = _a1111_rows(parameters)
+    if rows:
+        return {"rows": rows, "raw": parameters}, (width, height)
+    return None, (width, height)
+
+
+def _render_entry_block(name: str, rows: list[tuple[str, str]], raw: str) -> str:
+    """One ``image-container`` block in the exact shape ``private_logger.log`` writes."""
+    div_name = name.replace(".", "_")
+    href = urllib.parse.quote(name)
+    item = f'<div id="{html.escape(div_name)}" class="image-container"><hr><table><tr>\n'
+    item += (f"<td><a href=\"{href}\" target=\"_blank\"><img src='{href}' "
+             "onerror=\"this.closest('.image-container').style.display='none';\" loading='lazy'/></a>"
+             f"<div>{html.escape(name)}</div></td>")
+    item += "<td><table class='metadata'>"
+    for label, value in rows:
+        value_txt = html.escape(str(value)).replace("\n", " <br> ")
+        item += f"<tr><td class='label'>{html.escape(str(label))}</td><td class='value'>{value_txt}</td></tr>\n"
+    item += "</table>"
+    item += f"</br><button onclick=\"to_clipboard(this, '{urllib.parse.quote(raw, safe='')}')\">Copy to Clipboard</button>"
+    item += "</td></tr></table></div>\n\n"
+    return item
+
+
+def _log_names_in_folder(root_real: str, folder: Path) -> list[Path]:
+    """Retained Nexfocus ``.html`` logs sitting directly in ``folder`` (canonical, outside previews/staging)."""
+    found = []
+    try:
+        with os.scandir(folder) as it:
+            names = sorted(e.name for e in it if e.name.lower().endswith(".html") and e.name.lower() != "index.html")
+    except OSError:
+        return found
+    for name in names:
+        try:
+            candidate = resolve_under_outputs_root(root_real, _rel_posix(root_real, folder / name))
+        except ValueError:
+            continue
+        if os.path.normcase(str(candidate.parent)) != os.path.normcase(str(folder)):
+            continue
+        if _has_excluded_component(root_real, candidate) or not is_nexfocus_log(candidate):
+            continue
+        found.append(candidate)
+    return found
+
+
+def _same_folder_names(entries: list[LogEntry], folder: Path) -> set[str]:
+    """Normcased names of the images in ``folder`` that ``entries`` show."""
+    folder_cmp = os.path.normcase(str(folder))
+    names: set[str] = set()
+    for entry in entries:
+        if not entry.image_rel:
+            continue
+        unquoted = urllib.parse.unquote(entry.image_rel).replace("\\", "/")
+        if unquoted.lower().startswith("file:") or _CONTROL_CHARS_RE.search(unquoted):
+            continue
+        if "/" not in unquoted:
+            names.add(os.path.normcase(unquoted))
+            continue
+        image_path = entry.image_path
+        if image_path is not None and os.path.normcase(str(image_path.parent)) == folder_cmp:
+            names.add(os.path.normcase(image_path.name))
+    return names
+
+
+def _free_log_name(folder: Path) -> str:
+    for name in ["log.html", "log_recovered.html"] + [f"log_recovered_{n}.html" for n in range(2, 1000)]:
+        if not os.path.lexists(folder / name):
+            return name
+    raise OSError("Could not find a free log file name.")
+
+
+def _atomic_write_text(target: Path, text: str, *, exclusive: bool) -> None:
+    """Temp file + fsync + replace. ``exclusive`` reserves ``target`` first so an existing file is never clobbered."""
+    tmp_path = target.with_name(f".tmp_sync_{os.getpid()}_{uuid.uuid4().hex}.html")
+    reserved = False
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        if exclusive:
+            open(target, "xb").close()
+            reserved = True
+        os.replace(tmp_path, target)
+        reserved = False
+    except BaseException:
+        if reserved:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+        raise
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def sync_unlogged_images(outputs_root, rel_dir: str = "", *, target_log: str | None = None, dry_run: bool = True,
+                         include_no_metadata: bool = False, create_backup: bool = True, lock_resolver=None) -> dict:
+    """Add the images of ``rel_dir`` that no log in that folder shows, from their embedded metadata.
+
+    A folder without a log gets a new chronological ``log.html`` (never over an existing file); a folder with one log
+    gets the new entries merged in chronological order after the original is saved as a non-clobbering ``.bak``. With
+    several logs, ``target_log`` (a log of that folder, or ``"__new__"``) picks the destination. Dry run (the default)
+    reports and changes nothing. Raises ValueError for a bad path/target or an undecodable log, PermissionError (apply
+    only) when the folder is in use.
+    """
+    root_real = os.path.realpath(str(outputs_root))
+    folder = resolve_under_outputs_root(root_real, rel_dir, allow_root=True)
+    if not folder.is_dir():
+        raise ValueError("Folder not found.")
+    if _has_excluded_component(root_real, os.path.join(str(folder), "_")):
+        raise ValueError("Previews and staging folders are not served here.")
+    resolver = _make_lock_resolver(outputs_root, lock_resolver)
+    lock = resolver(folder)
+    locked = bool(lock.get("locked"))
+    if locked and not dry_run:
+        raise PermissionError(lock.get("detail") or "This folder is in use.")
+
+    folder_cmp = os.path.normcase(str(folder))
+    root_path = Path(root_real)
+    images: dict[str, str] = {}
+    with os.scandir(folder) as it:
+        for e in it:
+            try:
+                if (os.path.splitext(e.name)[1].lower() in IMAGE_EXTENSIONS and not e.is_symlink()
+                        and e.is_file(follow_symlinks=False)):
+                    images[os.path.normcase(e.name)] = e.name
+            except OSError:
+                continue
+    logs = _log_names_in_folder(root_real, folder)
+    parsed = {}
+    referenced: set[str] = set()
+    for log_path in logs:
+        text = log_path.read_bytes().decode("utf-8")  # strict: bytes we cannot round-trip are never rewritten
+        parsed[log_path] = (text, _parse_log_text(text, log_path, root_path))
+        referenced |= _same_folder_names(parsed[log_path][1][2], folder)
+    unlogged = sorted((name for key, name in images.items() if key not in referenced), key=str.lower)
+
+    available = [_rel_posix(root_real, p) for p in logs]
+    chosen: Path | None = None
+    if target_log == "__new__":
+        mode = "create"
+    elif target_log:
+        chosen = resolve_under_outputs_root(root_real, target_log)
+        if (os.path.normcase(str(chosen.parent)) != folder_cmp or _has_excluded_component(root_real, chosen)
+                or chosen not in logs):
+            raise ValueError("The chosen log is not a log of this folder.")
+        mode = "append"
+    elif not logs:
+        mode = "create"
+    elif len(logs) == 1:
+        mode, chosen = "append", logs[0]
+    elif dry_run:
+        mode = "choose"
+    else:
+        raise ValueError("Multiple logs exist in this folder; specify target_log or '__new__'.")
+
+    built = []  # (name, rows, raw)
+    skipped: list[str] = []
+    with_metadata = without_metadata = 0
+    for name in unlogged:
+        record, (width, height) = read_embedded_image_metadata(folder / name)
+        if record is not None:
+            with_metadata += 1
+            rows = list(record["rows"])
+            if not any(label == "Resolution" for label, _ in rows) and width and height:
+                rows.append(("Resolution", f"({width}, {height})"))
+            built.append((name, rows, record["raw"]))
+            continue
+        without_metadata += 1
+        if include_no_metadata:
+            stamp = _TIMESTAMP_RE.search(name)
+            when = stamp.group(1) if stamp else datetime.fromtimestamp(os.stat(folder / name).st_mtime).strftime("%Y-%m-%d_%H-%M-%S")
+            rows = [("Resolution", f"({width}, {height})")] if width and height else []
+            rows += [("Timestamp", when), ("Metadata", "(none embedded)")]
+            built.append((name, rows, json.dumps({k: v for k, v in rows}, indent=2)))
+        else:
+            skipped.append(name)
+
+    new_log = _free_log_name(folder) if mode == "create" else None
+    to_add = len(built)
+    result = {
+        "folder": "" if _rel_posix(root_real, folder) == "." else _rel_posix(root_real, folder),
+        "dry_run": bool(dry_run),
+        "mode": mode,
+        "target_log": _rel_posix(root_real, chosen) if chosen else (
+            _rel_posix(root_real, folder / new_log) if new_log else None),
+        "available_logs": available,
+        "unlogged_total": len(unlogged),
+        "with_metadata": with_metadata,
+        "without_metadata": without_metadata,
+        "skipped_files": skipped[:20],
+        "to_add": to_add,
+        "locked": locked,
+        "lock": lock,
+        "can_apply": bool(not locked and mode != "choose" and to_add),
+        "backup": None,
+        "written": False,
+        "rel_log": None,
+    }
+    if dry_run or not to_add or mode == "choose":
+        return result
+
+    new_blocks = [_render_entry_block(name, rows, raw) for name, rows, raw in built]
+    if mode == "append":
+        text, (label, _, existing) = parsed[chosen]
+        all_entries = list(existing) + [_make_entry(b.strip(), len(existing) + i, folder, root_path)
+                                        for i, b in enumerate(new_blocks)]
+        ordered = sorted(all_entries, key=lambda e: e.sort_key())
+        if create_backup:
+            result["backup"] = _write_backup(chosen, chosen.read_bytes())
+        _atomic_write_text(chosen, render_log_html(label, [e.block_html for e in ordered]), exclusive=False)
+        result["rel_log"] = _rel_posix(root_real, chosen)
+    else:
+        label = folder.name or Path(root_real).name or "log"
+        entries = [_make_entry(b.strip(), i, folder, root_path) for i, b in enumerate(new_blocks)]
+        ordered = sorted(entries, key=lambda e: e.sort_key())
+        text = render_log_html(label, [e.block_html for e in ordered])
+        for attempt in range(50):
+            name = _free_log_name(folder)
+            try:
+                _atomic_write_text(folder / name, text, exclusive=True)
+            except FileExistsError:
+                continue
+            result["rel_log"] = _rel_posix(root_real, folder / name)
+            result["target_log"] = result["rel_log"]
+            break
+        else:
+            raise OSError("Could not reserve a free log file name.")
+    result["written"] = True
+    return result
+
+
+def fix_log_chronological(outputs_root, rel_log: str, *, dry_run: bool = True, create_backup: bool = True,
+                          lock_resolver=None) -> dict:
+    """Rewrite a legacy newest-first or out-of-order log in chronological order. Dry run by default; changes nothing then.
+
+    Entries are kept verbatim; the original is saved as a non-clobbering ``.bak`` first and the rewrite is atomic.
+    """
+    root_real = os.path.realpath(str(outputs_root))
+    log_path = resolve_under_outputs_root(root_real, rel_log)
+    if _has_excluded_component(root_real, log_path):
+        raise ValueError("Previews and staging folders are not served here.")
+    if not is_nexfocus_log(log_path):
+        raise ValueError("Not a Nexfocus log.")
+    resolver = _make_lock_resolver(outputs_root, lock_resolver)
+    lock = resolver(log_path.parent)
+    locked = bool(lock.get("locked"))
+    if locked and not dry_run:
+        raise PermissionError(lock.get("detail") or "This log's folder is in use.")
+
+    original = log_path.read_bytes()
+    text = original.decode("utf-8")
+    label, is_marked, entries = _parse_log_text(text, log_path, Path(root_real))
+    already = bool(is_marked and is_chronologically_sorted(entries))
+    needs_fix = not already
+    result = {
+        "rel_log": _rel_posix(root_real, log_path),
+        "dry_run": bool(dry_run),
+        "entries_count": len(entries),
+        "already_chronological": already,
+        "needs_fix": needs_fix,
+        "locked": locked,
+        "lock": lock,
+        "can_fix": bool(not locked and needs_fix),
+        "backup": None,
+        "rewritten": False,
+    }
+    if dry_run or not needs_fix:
+        return result
+    ordered = sorted(entries, key=lambda e: e.sort_key())
+    if create_backup:
+        result["backup"] = _write_backup(log_path, original)
+    _atomic_write_text(log_path, render_log_html(label, [e.block_html for e in ordered]), exclusive=False)
+    result["rewritten"] = True
     return result
 
 

@@ -31,10 +31,12 @@ from modules.log_library import (
     _has_excluded_component,
     _is_inside_or_equal,
     clean_missing_entries,
-    discover_logs,
+    discover_logs_and_unlogged,
+    fix_log_chronological,
     is_nexfocus_log,
     read_log_entries,
     resolve_under_outputs_root,
+    sync_unlogged_images,
 )
 
 
@@ -448,7 +450,7 @@ def create_log_panel_router(
             raise HTTPException(status_code=404, detail="File not found.")
         return path
 
-    def _discover(root: str, resolver=None) -> list[dict]:
+    def _discover(root: str, resolver=None) -> tuple[list[dict], list[dict]]:
         """Discovered logs that pass the same canonical policy as the file routes.
 
         ``discover_logs`` prunes ``previews``/``staging`` by directory name only, so an in-root junction with an
@@ -456,7 +458,8 @@ def create_log_panel_router(
         Drop those before ``display_path`` is computed so the names stay unambiguous for what is retained.
         """
         retained = []
-        for item in discover_logs(root, lock_resolver=resolver):
+        logs, unlogged = discover_logs_and_unlogged(root, lock_resolver=resolver)  # one walk of the root
+        for item in logs:
             try:
                 canonical = resolve_under_outputs_root(root, item["rel_log"])
             except ValueError:
@@ -464,20 +467,25 @@ def create_log_panel_router(
             if _has_excluded_component(root, canonical) or not canonical.is_file():
                 continue
             retained.append(item)
-        return _with_display_paths(retained)
+        return _with_display_paths(retained), unlogged
 
     @router.get("/list")
     def list_logs() -> dict[str, Any]:
         roots_out: list[dict] = []
         logs: list[dict] = []
+        unlogged_folders: list[dict] = []
         for item in _roots_table():
             info = _root_info(item)
             if info["exists"] and not info["conflict"]:
                 try:
-                    found = _discover(os.path.realpath(item["path"]), _lock_for(item["id"]))
+                    found, bare = _discover(os.path.realpath(item["path"]), _lock_for(item["id"]))
                 except OSError as exc:
                     info["exists"], info["error"] = False, f"Folder not readable: {exc}"
-                    found = []
+                    found, bare = [], []
+                for folder in bare:
+                    folder["root_id"], folder["root_label"] = item["id"], item["label"]
+                    folder["folder"] = _scope(item["id"], folder["rel_dir"])
+                    unlogged_folders.append(folder)
                 for log in found:
                     log["root_id"], log["root_label"] = item["id"], item["label"]
                     log["rel_log"] = _scope(item["id"], log["rel_log"])
@@ -486,7 +494,8 @@ def create_log_panel_router(
                     logs.append(log)
                 info["count"] = len(found)
             roots_out.append(info)
-        return {"roots": roots_out, "logs": logs, "count": len(logs), "backfill": manager.status()}
+        return {"roots": roots_out, "logs": logs, "count": len(logs), "unlogged_folders": unlogged_folders,
+                "backfill": manager.status()}
 
     @router.get("/roots")
     def get_roots() -> dict[str, Any]:
@@ -773,6 +782,84 @@ def create_log_panel_router(
             results.append(result)
             for key in ("removed", "kept", "cross_folder_missing", "orphan_previews", "orphan_previews_removed"):
                 totals[key] += result[key]
+            totals["locked_logs"] += 1 if result["locked"] else 0
+        return {"dry_run": dry_run, "results": results, "totals": totals}
+
+    @router.post("/sync-unlogged")
+    def sync_unlogged(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        """Add images no log shows to a log (new or existing) from their embedded metadata. ``dry_run`` is the default."""
+        payload = payload or {}
+        folder_spec = payload.get("folder", "")
+        if not isinstance(folder_spec, str):
+            raise HTTPException(status_code=400, detail="'folder' must be a path string.")
+        root_id, rel = _split(folder_spec)
+        root = _root_path(root_id)
+        target = payload.get("target_log")
+        if target is not None and target != "__new__":
+            if not isinstance(target, str) or not target.strip():
+                raise HTTPException(status_code=400, detail="'target_log' must be a log path or '__new__'.")
+            target_root, target = _split(target)
+            if target_root != root_id:
+                raise HTTPException(status_code=400, detail="The chosen log is in a different workspace folder.")
+        dry_run = bool(payload.get("dry_run", True))
+        try:
+            result = sync_unlogged_images(root, rel, target_log=target, dry_run=dry_run,
+                                          include_no_metadata=bool(payload.get("include_no_metadata", False)),
+                                          create_backup=bool(payload.get("create_backup", True)),
+                                          lock_resolver=_lock_for(root_id))
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail=f"Folder not readable: {exc}") from exc
+        if result["written"] and result.get("rel_log"):
+            _invalidate_logger_cache(resolve_under_outputs_root(root, result["rel_log"]))
+        result["folder"] = _scope(root_id, result["folder"])
+        result["root_id"] = root_id
+        result["available_logs"] = [_scope(root_id, name) for name in result["available_logs"]]
+        for key in ("target_log", "rel_log"):
+            if result.get(key):
+                result[key] = _scope(root_id, result[key])
+        return result
+
+    @router.post("/fix-chronological")
+    def fix_chronological(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        """Rewrite legacy newest-first or out-of-order logs chronologically. ``dry_run`` (the default) changes nothing."""
+        payload = payload or {}
+        specs = list(dict.fromkeys(_string_list(payload.get("logs"), "logs")))
+        dry_run = bool(payload.get("dry_run", True))
+        backup = bool(payload.get("create_backup", True))
+        plan = [(spec, *_split(spec)) for spec in specs]
+
+        def run(root_id: str, rel: str, *, dry: bool) -> dict:
+            root = _root_path(root_id)
+            try:
+                result = fix_log_chronological(root, rel, dry_run=dry, create_backup=backup, lock_resolver=_lock_for(root_id))
+            except PermissionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except ValueError as exc:  # includes a log that is not strict UTF-8
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except OSError as exc:
+                raise HTTPException(status_code=404, detail=f"Log not readable: {exc}") from exc
+            if result["rewritten"]:
+                _invalidate_logger_cache(resolve_under_outputs_root(root, rel))
+            return result
+
+        previews = [(root_id, run(root_id, rel, dry=True)) for _, root_id, rel in plan]  # validates every log first
+        if not dry_run:
+            busy = [spec for (spec, _, _), (_, result) in zip(plan, previews) if result["locked"]]
+            if busy:  # nothing has been changed yet: one locked log refuses the whole request
+                raise HTTPException(status_code=409, detail="These logs are in use by the current Output Folder or a queued or running task: "
+                                    + ", ".join(busy))
+            previews = [(root_id, run(root_id, rel, dry=False)) for _, root_id, rel in plan]
+        results = []
+        totals = {"fixed": 0, "already_chronological": 0, "locked_logs": 0}
+        for root_id, result in previews:
+            result["rel_log"] = _scope(root_id, result["rel_log"])
+            results.append(result)
+            totals["fixed"] += 1 if result["rewritten"] else 0
+            totals["already_chronological"] += 1 if result["already_chronological"] else 0
             totals["locked_logs"] += 1 if result["locked"] else 0
         return {"dry_run": dry_run, "results": results, "totals": totals}
 
