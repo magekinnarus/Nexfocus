@@ -31,12 +31,17 @@ from modules.log_library import (
     _has_excluded_component,
     _is_inside_or_equal,
     clean_missing_entries,
+    delete_empty_log,
+    delete_log_folder,
     discover_logs_and_unlogged,
     fix_log_chronological,
     is_nexfocus_log,
     read_log_entries,
+    rename_log_file,
+    rename_log_folder,
     resolve_under_outputs_root,
     sync_unlogged_images,
+    transfer_log_entries,
 )
 
 
@@ -349,6 +354,16 @@ def _invalidate_logger_cache(log_path: Path) -> None:
             pass
 
 
+def _invalidate_logger_cache_under(folder_path: Path | str) -> None:
+    """Forget every cached log inside a renamed folder in the running app's log writer."""
+    logger = sys.modules.get("modules.private_logger")
+    if logger is not None:
+        try:
+            logger.invalidate_log_cache_under(folder_path)
+        except Exception:
+            pass
+
+
 def create_log_panel_router(
     outputs_root_fn: Callable[[], Any] | None = None,
     backfill_manager: PreviewBackfillManager | None = None,
@@ -489,6 +504,8 @@ def create_log_panel_router(
                 for log in found:
                     log["root_id"], log["root_label"] = item["id"], item["label"]
                     log["rel_log"] = _scope(item["id"], log["rel_log"])
+                    thumb = log.pop("thumb", None)
+                    log["thumb_url"] = f"/api/logs/image?path={_quote(_scope(item['id'], thumb))}&preview=1" if thumb else None
                     if log["rel_dir"]:
                         log["rel_dir"] = _scope(item["id"], log["rel_dir"])
                     logs.append(log)
@@ -862,6 +879,185 @@ def create_log_panel_router(
             totals["already_chronological"] += 1 if result["already_chronological"] else 0
             totals["locked_logs"] += 1 if result["locked"] else 0
         return {"dry_run": dry_run, "results": results, "totals": totals}
+
+    # ---- organize: move entries, rename in place, delete (W03c2) ----
+
+    def _lock_factory():
+        """``root path -> lock resolver`` for the engine; refuses shadowed roots the same way as every scoped route."""
+        by_path = {}
+        for item in _roots_table():
+            if not item.get("conflict"):
+                by_path[os.path.normcase(os.path.realpath(item["path"]))] = item["id"]
+
+        def for_root(root_real: str):
+            root_id = by_path.get(os.path.normcase(os.path.realpath(root_real)))
+            return _lock_for(root_id) if root_id else _not_locked
+        return for_root
+
+    def _scoped_roots() -> dict[str, str]:
+        return {os.path.normcase(os.path.realpath(i["path"])): i["id"] for i in _roots_table() if not i.get("conflict")}
+
+    def _guard(fn):
+        try:
+            return fn()
+        except HTTPException:
+            raise
+        except (PermissionError, FileExistsError, LookupError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc.args[0] if isinstance(exc, KeyError) else exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Not found: {exc}") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not complete the change: {exc}") from exc
+
+    def _finish(result: dict) -> dict:
+        """Scope every path in an engine result, drop internals and tell the running logger what changed."""
+        ids = _scoped_roots()
+
+        def scope(root_real: str, rel: str) -> str:
+            return _scope(ids.get(os.path.normcase(os.path.realpath(root_real)), "main"), rel)
+
+        for path in result.pop("_invalidate", []):
+            _invalidate_logger_cache(Path(path))
+        for key in ("dests", "source_logs_updated", "source_logs_deleted", "locked_sources", "parts"):
+            for item in result.get(key, []) or []:
+                item["rel_log"] = scope(item.pop("root"), item["rel_log"])
+        if result.get("dest_root") is not None:
+            result["dest_rel_log"] = scope(result.pop("dest_root"), result["dest_rel_log"])
+        if result.get("source_root") is not None:
+            result["source_rel_log"] = scope(result.pop("source_root"), result["source_rel_log"])
+        return result
+
+    def _dest_of(spec) -> tuple[str, str, str]:
+        if spec is None:
+            spec = ""
+        if not isinstance(spec, str):
+            raise HTTPException(status_code=400, detail="'dest_folder' must be a folder path string.")
+        root_id, rel = _split(spec)
+        _lock_for(root_id)
+        return root_id, _root_path(root_id), rel
+
+    @router.post("/transfer")
+    def transfer(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        """Move chosen entries, with their images and previews, into a folder/log of any workspace folder."""
+        payload = payload or {}
+        raw = payload.get("entries")
+        if not isinstance(raw, list) or not raw:
+            raise HTTPException(status_code=400, detail="'entries' must be a non-empty list.")
+        selections = []
+        for item in raw:
+            if not isinstance(item, dict) or not isinstance(item.get("log"), str) or not isinstance(item.get("entry_id"), str):
+                raise HTTPException(status_code=400, detail="Each entry needs 'log', 'entry_id' and 'entry_index'.")
+            root_id, rel = _split(item["log"])
+            _lock_for(root_id)
+            selections.append((_root_path(root_id), rel, item["entry_id"], item.get("entry_index")))
+        _, dest_root, dest_rel = _dest_of(payload.get("dest_folder"))
+        mode = payload.get("mode", "copy")
+        name = payload.get("dest_log_name") or "log.html"
+        return _finish(_guard(lambda: transfer_log_entries(
+            selections, dest_root, dest_rel, dest_log_name=name, mode=mode, dry_run=bool(payload.get("dry_run", True)),
+            lock_resolver_for_root=_lock_factory(), delete_empty=bool(payload.get("delete_empty", False)))))
+
+    @router.post("/delete-empty")
+    def delete_empty(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        """Delete logs that have no entries. ``dry_run`` (the default) changes nothing."""
+        payload = payload or {}
+        specs = list(dict.fromkeys(_string_list(payload.get("logs"), "logs")))
+        dry_run = bool(payload.get("dry_run", True))
+        plan = [(spec, *_split(spec)) for spec in specs]
+
+        def run(root_id: str, rel: str, *, dry: bool) -> dict:
+            root = _root_path(root_id)
+            result = _guard(lambda: delete_empty_log(root, rel, dry_run=dry, lock_resolver=_lock_for(root_id)))
+            if result["deleted"]:
+                _invalidate_logger_cache(Path(root) / rel)
+            return result
+
+        previews = [(root_id, run(root_id, rel, dry=True)) for _, root_id, rel in plan]
+        if not dry_run:
+            busy = [spec for (spec, _, _), (_, r) in zip(plan, previews) if r["locked"] and r["empty"]]
+            if busy:
+                raise HTTPException(status_code=409, detail="These logs are in use by the current Output Folder or a queued or running task: " + ", ".join(busy))
+            previews = [(root_id, run(root_id, rel, dry=False) if r["can_delete"] else r) for (_, root_id, rel), (_, r) in zip(plan, previews)]
+        results = []
+        for root_id, r in previews:
+            r["rel_log"] = _scope(root_id, r["rel_log"])
+            results.append(r)
+        deletable = [r for r in results if r["can_delete"] or r["deleted"]]
+        return {"dry_run": dry_run, "results": results, "can_apply": bool(deletable and dry_run), "locked": any(r["locked"] and r["empty"] for r in results),
+                "source_logs_deleted": [{"rel_log": r["rel_log"]} for r in deletable],
+                "totals": {"deleted": sum(1 for r in results if r["deleted"]), "deletable": len(deletable),
+                           "skipped_with_images": sum(1 for r in results if not r["empty"])}}
+
+    @router.post("/delete-log")
+    def delete_log(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        """Delete one log file, whatever it holds. Image files are never touched."""
+        payload = payload or {}
+        spec = payload.get("log")
+        if not isinstance(spec, str) or not spec.strip():
+            raise HTTPException(status_code=400, detail="'log' must be a log path.")
+        root_id, rel = _split(spec)
+        root = _root_path(root_id)
+        result = _guard(lambda: delete_empty_log(root, rel, dry_run=bool(payload.get("dry_run", True)), lock_resolver=_lock_for(root_id), any_log=True))
+        if result["deleted"]:
+            _invalidate_logger_cache(Path(root) / rel)
+        result["rel_log"] = _scope(root_id, result["rel_log"])
+        return result
+
+    @router.post("/delete-folder")
+    def delete_folder(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        """Delete a folder and everything in it (images too). Applying needs ``confirm: true`` after a dry run showed the counts."""
+        payload = payload or {}
+        spec = payload.get("folder")
+        if not isinstance(spec, str) or not spec.strip():
+            raise HTTPException(status_code=400, detail="'folder' must be a folder path.")
+        root_id, rel = _split(spec)
+        if not rel.strip().strip("/\\."):
+            raise HTTPException(status_code=400, detail="The workspace folder itself cannot be deleted.")
+        root = _root_path(root_id)
+        result = _guard(lambda: delete_log_folder(root, rel, dry_run=bool(payload.get("dry_run", True)), confirm=bool(payload.get("confirm", False)),
+                                                  lock_resolver=_lock_for(root_id)))
+        if result["deleted"]:
+            _invalidate_logger_cache_under(Path(root) / rel)
+        result["rel_dir"] = _scope(root_id, result["rel_dir"])
+        return result
+
+    @router.post("/rename-log")
+    def rename_log(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        payload = payload or {}
+        spec = payload.get("log")
+        if not isinstance(spec, str) or not spec.strip():
+            raise HTTPException(status_code=400, detail="'log' must be a log path.")
+        root_id, rel = _split(spec)
+        root = _root_path(root_id)
+        dry_run = bool(payload.get("dry_run", True))
+        result = _guard(lambda: rename_log_file(root, rel, payload.get("new_name"), dry_run=dry_run, lock_resolver=_lock_for(root_id)))
+        if result["renamed"]:
+            _invalidate_logger_cache(Path(root) / result["old_rel_log"])
+            _invalidate_logger_cache(Path(root) / result["new_rel_log"])
+        result["old_rel_log"] = _scope(root_id, result["old_rel_log"])
+        result["new_rel_log"] = _scope(root_id, result["new_rel_log"])
+        return result
+
+    @router.post("/rename-folder")
+    def rename_folder(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        payload = payload or {}
+        spec = payload.get("folder")
+        if not isinstance(spec, str) or not spec.strip():
+            raise HTTPException(status_code=400, detail="'folder' must be a folder path.")
+        root_id, rel = _split(spec)
+        if not rel.strip().strip("/\\.") :
+            raise HTTPException(status_code=400, detail="The workspace folder itself cannot be renamed.")
+        root = _root_path(root_id)
+        dry_run = bool(payload.get("dry_run", True))
+        result = _guard(lambda: rename_log_folder(root, rel, payload.get("new_name"), dry_run=dry_run, lock_resolver=_lock_for(root_id)))
+        if result["renamed"]:
+            _invalidate_logger_cache_under(Path(root) / result["old_rel_dir"])
+            _invalidate_logger_cache_under(Path(root) / result["new_rel_dir"])
+        result["old_rel_dir"] = _scope(root_id, result["old_rel_dir"])
+        result["new_rel_dir"] = _scope(root_id, result["new_rel_dir"])
+        return result
 
     @router.post("/stage")
     def stage_images(payload: dict | None = Body(default=None)) -> dict[str, Any]:

@@ -18,6 +18,7 @@ import html
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -681,6 +682,7 @@ def _discover_all(outputs_root, lock_resolver=None, *, with_unlogged: bool = Tru
         folder_cmp = info["cmp"] if info else folder_key
         folder_cmps[folder_key] = folder_cmp
         present = fresh = 0
+        thumb = None
         for entry in entries:
             image_path, exists, is_fresh = cache.resolve(entry)
             if not exists:
@@ -688,9 +690,11 @@ def _discover_all(outputs_root, lock_resolver=None, *, with_unlogged: bool = Tru
             present += 1
             if is_fresh:
                 fresh += 1
+                if thumb is None and image_path is not None:
+                    thumb = _rel_posix(root_real, image_path)  # the first image with a fresh preview stands for the log
             if image_path is not None and os.path.normcase(str(image_path.parent)) == folder_cmp:
                 names.add(os.path.normcase(image_path.name))
-        counted.append((path, label, is_marked, entries, present, fresh))
+        counted.append((path, label, is_marked, entries, present, fresh, thumb))
 
     unlogged_by_folder: dict[str, int] = {}
     for folder_key, names in referenced.items():
@@ -704,7 +708,7 @@ def _discover_all(outputs_root, lock_resolver=None, *, with_unlogged: bool = Tru
         unlogged_by_folder[folder_key] = count
 
     results = []
-    for path, label, is_marked, entries, present, fresh in counted:
+    for path, label, is_marked, entries, present, fresh, thumb in counted:
         rel_log = _rel_posix(root_real, path)
         rel_dir = _rel_posix(root_real, path.parent)
         folder_key = os.path.normcase(str(path.parent))
@@ -724,6 +728,7 @@ def _discover_all(outputs_root, lock_resolver=None, *, with_unlogged: bool = Tru
                 "previews_fresh": fresh,
                 "previews_missing": present - fresh,
                 "unlogged_images": unlogged_by_folder.get(folder_key, 0),
+                "thumb": thumb,
                 "lock": resolver(path.parent),
             }
         )
@@ -802,6 +807,7 @@ def read_log_entries(outputs_root, rel_log: str, *, preserve_order: bool = True,
         out_entries.append(
             {
                 "entry_id": entry.entry_id,
+                "entry_index": entry.chrono_seq,
                 "source_log": rel_log_posix,
                 "filename": entry.filename,
                 "timestamp": entry.timestamp,
@@ -1726,3 +1732,704 @@ class PreviewBackfillManager:
         if thread is not None:
             thread.join(timeout)
         return not self._is_running()
+
+
+# ---------------------------------------------------------------------------
+# Organize (W03c2): name checks, preview-aware move, rename, delete
+# ---------------------------------------------------------------------------
+
+_WIN_RESERVED_NAMES = frozenset(["con", "prn", "aux", "nul"] + [f"com{i}" for i in range(1, 10)] + [f"lpt{i}" for i in range(1, 10)])
+_WIN_FORBIDDEN_CHARS = frozenset('<>:"|?*')
+
+
+def _validate_single_name(raw, *, is_log: bool = False) -> str:
+    """One safe file or folder name (never a path). With ``is_log`` ``.html`` is appended when missing."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("A name is required.")
+    if _CONTROL_CHARS_RE.search(raw):
+        raise ValueError("Names must not contain control characters.")
+    if "/" in raw or "\\" in raw:
+        raise ValueError("Use a single name without slashes; this never moves anything.")
+    if raw in (".", "..") or raw[0] in ". " or raw[-1] in ". ":
+        raise ValueError("A name must not start or end with a dot or a space.")
+    if any(ch in _WIN_FORBIDDEN_CHARS for ch in raw):
+        raise ValueError('A name must not contain any of < > : " | ? *')
+    if is_log and raw.lower().endswith(".bak"):
+        raise ValueError("That log name is reserved.")
+    name = raw
+    if is_log and not name.lower().endswith(".html"):
+        name += ".html"
+    if len(name) > 200:
+        raise ValueError("That name is too long.")
+    if name.split(".", 1)[0].strip().lower() in _WIN_RESERVED_NAMES:
+        raise ValueError("That name is reserved by Windows.")
+    if is_excluded_subdir_name(name):
+        raise ValueError("'previews' and 'staging' are reserved folder names.")
+    if is_log and (name.lower() == "index.html" or name.lower().endswith(".bak")):
+        raise ValueError("That log name is reserved.")
+    return name
+
+
+def _resolve_dest_dir(root_real: str, rel_dir, *, allow_create: bool = True) -> tuple[Path, list[str]]:
+    """Canonical destination folder inside the root and the missing folders that would be created (none made here)."""
+    raw = str(rel_dir or "")
+    if _CONTROL_CHARS_RE.search(raw):
+        raise ValueError("Path must not contain control characters.")
+    raw = raw.strip().replace("\\", "/")
+    root_cmp = os.path.normcase(root_real)
+    if os.path.isabs(raw) or re.match(r"^[A-Za-z]:", raw):
+        try:
+            raw = os.path.relpath(os.path.realpath(raw), root_real).replace("\\", "/")
+        except ValueError:
+            raise ValueError("The folder must stay inside its workspace folder.") from None
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if ".." in parts:
+        raise ValueError("The folder must stay inside its workspace folder.")
+    current, create = root_real, []
+    for part in parts:
+        if is_excluded_subdir_name(part):
+            raise ValueError("Previews and staging folders cannot be a destination.")
+        nxt = os.path.join(current, part)
+        if os.path.lexists(nxt):
+            if _is_link_like(nxt):
+                nxt = os.path.realpath(nxt)
+                if not _is_inside_or_equal(root_cmp, os.path.normcase(nxt)):
+                    raise ValueError("A folder on that path is a link leaving the workspace folder.")
+            if not os.path.isdir(nxt):
+                raise ValueError(f"'{part}' is not a folder.")
+        else:
+            if not allow_create:
+                raise ValueError(f"Folder not found: {part}")
+            _validate_single_name(part)
+            create.append(nxt)
+        current = nxt
+    if _has_excluded_component(root_real, os.path.join(current, "_")):
+        raise ValueError("Previews and staging folders cannot be a destination.")
+    return Path(current), create
+
+
+class _SrcLog:
+    """One validated Nexfocus log, parsed from strictly decoded bytes."""
+
+    def __init__(self, root_real: str, path: Path):
+        self.root = root_real
+        self.path = path
+        self.original = path.read_bytes()
+        self.text = self.original.decode("utf-8")  # strict: bytes we cannot round-trip are never rewritten
+        self.label, self.marked, self.entries = _parse_log_text(self.text, path, Path(root_real))
+        self.remove: set[int] = set()
+
+    @property
+    def key(self) -> str:
+        return os.path.normcase(str(self.path))
+
+    @property
+    def rel(self) -> str:
+        return _rel_posix(self.root, self.path)
+
+
+def _load_src(root_real: str, rel_log: str, cache: dict | None = None) -> _SrcLog:
+    path = resolve_under_outputs_root(root_real, rel_log)
+    if _has_excluded_component(root_real, path):
+        raise ValueError("Previews and staging folders are not served here.")
+    key = os.path.normcase(str(path))
+    if cache is not None and key in cache:
+        return cache[key]
+    if not is_nexfocus_log(path):
+        raise ValueError("Not a Nexfocus log.")
+    src = _SrcLog(root_real, path)
+    if cache is not None:
+        cache[key] = src
+    return src
+
+
+def _removal_text(src: _SrcLog) -> str:
+    """Source log text without the entries in ``src.remove``; everything else is kept byte for byte."""
+    n = len(src.entries)
+    parts = src.text.split(LOG_SPLIT_MARKER)
+    if len(parts) == 3:
+        before, middle, after = parts
+        spans = _image_container_spans(middle)
+        if len(spans) != n:
+            raise ValueError("Unrecognised image-container structure; nothing was changed.")
+        pieces, cursor = [], 0
+        for i, (start, end) in enumerate(spans):
+            seq = i if src.marked else n - 1 - i
+            pieces.append(middle[cursor:start])
+            if seq not in src.remove:
+                pieces.append(middle[start:end])
+            cursor = end
+        pieces.append(middle[cursor:])
+        return before + LOG_SPLIT_MARKER + "".join(pieces) + LOG_SPLIT_MARKER + after
+    if len(parts) == 1:
+        return render_log_html(src.label, [e.block_html for e in src.entries if e.chrono_seq not in src.remove])
+    raise ValueError("Unrecognised log structure; nothing was changed.")
+
+
+def _safe_source_image(entry: LogEntry, src_root: str) -> Path | None:
+    """The entry's image when it is a regular, non-link file strictly inside its workspace folder (not previews/staging)."""
+    if not entry.image_rel:
+        return None
+    img = entry.image_path
+    if img is None or img.suffix.lower() not in IMAGE_EXTENSIONS:
+        return None
+    if not _is_inside_or_equal(os.path.normcase(src_root), os.path.normcase(str(img))) or _has_excluded_component(src_root, img):
+        return None
+    lexical = os.path.normpath(os.path.join(str(entry.source_dir), urllib.parse.unquote(entry.image_rel)))
+    if _is_link_like(lexical) or _is_link_like(str(img)) or not os.path.isfile(img):
+        return None
+    return img
+
+
+def _safe_source_preview(img: Path) -> Path | None:
+    """``<image folder>/previews/<name>.webp`` when ``previews`` is a real folder inside the image folder (W03a F01)."""
+    folder = str(img.parent)
+    pdir = os.path.join(folder, PREVIEW_SUBDIR)
+    try:
+        if _is_link_like(pdir) or not os.path.isdir(pdir):
+            return None
+        if os.path.normcase(os.path.realpath(pdir)) != os.path.normcase(pdir):
+            return None
+        preview = os.path.join(pdir, img.name + PREVIEW_EXTENSION)
+        if _is_link_like(preview) or not os.path.isfile(preview):
+            return None
+    except OSError:
+        return None
+    return Path(preview)
+
+
+def _dest_previews_ok(dest_dir: Path) -> bool:
+    """False when ``<dest>/previews`` exists but is a link or not a real folder inside ``dest`` (never write through it)."""
+    pdir = os.path.join(str(dest_dir), PREVIEW_SUBDIR)
+    if not os.path.lexists(pdir):
+        return True
+    return (not _is_link_like(pdir) and os.path.isdir(pdir)
+            and os.path.normcase(os.path.realpath(pdir)) == os.path.normcase(os.path.join(os.path.realpath(str(dest_dir)), PREVIEW_SUBDIR)))
+
+
+def _unique_dest_name(dest_dir: Path, name: str, reserved: set[str]) -> str:
+    stem, ext = os.path.splitext(name)
+    candidate, n = name, 1
+    while (os.path.normcase(candidate) in reserved or os.path.lexists(os.path.join(str(dest_dir), candidate))
+           or os.path.lexists(os.path.join(str(dest_dir), PREVIEW_SUBDIR, candidate + PREVIEW_EXTENSION))):
+        n += 1
+        candidate = f"{stem}_{n}{ext}"
+    reserved.add(os.path.normcase(candidate))
+    return candidate
+
+
+def _rewrite_block(block: str, href: str, *, old_name: str | None = None, new_name: str | None = None) -> str:
+    """Point the entry's link and thumbnail at ``href``; on a rename also fix the visible file name and the container id."""
+    out = _LINK_IMG_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{href}{m.group(4)}{m.group(5)}{href}{m.group(7)}", block, count=1)
+    if old_name and new_name and old_name != new_name:
+        out = out.replace(f"<div>{html.escape(old_name)}</div>", f"<div>{html.escape(new_name)}</div>", 1)
+        id_match = _DIV_ID_RE.search(out)
+        if id_match:
+            for convert in (lambda n: n.replace(".", "_"), lambda n: re.sub(r"[^\w]", "_", n)):
+                if html.unescape(id_match.group(1)) == convert(old_name):
+                    start, end = id_match.span(1)
+                    out = out[:start] + html.escape(convert(new_name)) + out[end:]
+                    break
+    return out
+
+
+class _Dest:
+    """One destination log: where it goes and which entries (``(_SrcLog, LogEntry)``) travel into it."""
+
+    def __init__(self, root_real: str, dest_dir: Path, create: list[str], name: str, label: str, items: list, image_mode: str,
+                 *, must_be_new: bool = False):
+        self.root, self.dir, self.create, self.name = root_real, dest_dir, create, name
+        self.label, self.items, self.image_mode, self.must_be_new = label, items, image_mode, must_be_new
+        self.path = dest_dir / name
+        self.existing: _SrcLog | None = None
+        self.actions: list[dict] = []
+        self.text = ""
+        self.final_paths: list[str] = []
+
+    @property
+    def rel(self) -> str:
+        return _rel_posix(self.root, self.path)
+
+
+def _resolver_for(root_real: str, cache: dict, lock_resolver_for_root, lock_resolver=None):
+    key = os.path.normcase(root_real)
+    if key not in cache:
+        given = lock_resolver_for_root(root_real) if lock_resolver_for_root else lock_resolver
+        cache[key] = _make_lock_resolver(root_real, given)
+    return cache[key]
+
+
+def _plan_dest(dest: _Dest, srcs: dict, reserved: dict, stats: dict) -> None:
+    root_path = Path(dest.root)
+    dir_real = os.path.realpath(str(dest.dir))
+    dir_cmp = os.path.normcase(dir_real)
+    taken = reserved.setdefault(dir_cmp, set())
+    copied: dict[str, str] = {}
+    if os.path.lexists(dest.path):
+        if dest.must_be_new:
+            raise FileExistsError(f"A log named '{dest.name}' already exists here; nothing was changed.")
+        if _has_excluded_component(dest.root, dest.path) or not is_nexfocus_log(dest.path):
+            raise ValueError(f"'{dest.name}' already exists and is not a Nexfocus log; choose another log name.")
+        dest.existing = _SrcLog(dest.root, dest.path)
+    new_entries: list[LogEntry] = []
+    previews_to_check = False
+    for seq, (src, entry) in enumerate(dest.items):
+        action = {"src": src, "entry": entry, "copy": None, "preview": None, "delete": None}
+        img = _safe_source_image(entry, src.root) if entry.image_rel else None
+        if dest.image_mode == "link":
+            target = entry.image_path
+            if target is None:
+                stats["missing"] += 1
+                block = entry.block_html
+            else:
+                if img is None:
+                    stats["missing"] += 1
+                href = urllib.parse.quote(os.path.relpath(str(target), dir_real).replace(os.sep, "/"), safe="/")
+                block = _rewrite_block(entry.block_html, href)
+        elif img is None:
+            if entry.image_rel:
+                stats["missing"] += 1
+            block = entry.block_html
+        else:
+            img_cmp = os.path.normcase(str(img))
+            if os.path.normcase(str(img.parent)) == dir_cmp:
+                name, action["same_dir"] = img.name, True
+                taken.add(os.path.normcase(name))
+            elif img_cmp in copied:
+                name = copied[img_cmp]
+            else:
+                name = _unique_dest_name(dest.dir, img.name, taken)
+                copied[img_cmp] = name
+                preview = _safe_source_preview(img)
+                action["copy"] = (img, dest.dir / name)
+                stats["images"] += 1
+                if preview is not None and not os.path.lexists(os.path.join(dir_real, PREVIEW_SUBDIR, name + PREVIEW_EXTENSION)):
+                    action["preview"] = (preview, name + PREVIEW_EXTENSION)
+                    stats["previews"] += 1
+                    previews_to_check = True
+            if dest.image_mode == "move" and not action.get("same_dir"):
+                action["delete"] = img
+            block = _rewrite_block(entry.block_html, urllib.parse.quote(name), old_name=entry.filename, new_name=name)
+        action["block"] = block
+        dest.actions.append(action)
+        new_entries.append(_make_entry(block, seq, dest.dir, root_path))
+    if previews_to_check and not _dest_previews_ok(dest.dir):
+        raise ValueError("The destination's previews folder is a link or not a normal folder; refusing to write through it.")
+    all_entries = (list(dest.existing.entries) if dest.existing else []) + new_entries
+    ordered = sorted(all_entries, key=lambda e: e.sort_key())
+    label = dest.existing.label if dest.existing else dest.label
+    dest.text = render_log_html(label, [e.block_html for e in ordered])
+    dest.final_paths = [os.path.normcase(str(e.image_path)) for e in ordered if e.image_path is not None]
+
+
+class _Run:
+    """Everything this run created, so a fault removes only that and restores only what it overwrote."""
+
+    def __init__(self):
+        self.files: list[str] = []
+        self.dirs: list[str] = []
+        self.restores: list[tuple[Path, str]] = []
+
+    def rollback(self) -> None:
+        for path, text in reversed(self.restores):
+            try:
+                _atomic_write_text(path, text, exclusive=False)
+            except Exception:
+                pass
+        for path in reversed(self.files):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        for path in reversed(self.dirs):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+
+    def copy_new(self, src, dst) -> None:
+        with open(src, "rb") as fin, open(dst, "xb") as fout:  # 'x': a file that is already there is never touched
+            self.files.append(str(dst))
+            shutil.copyfileobj(fin, fout)
+            fout.flush()
+            os.fsync(fout.fileno())
+        try:
+            shutil.copystat(src, dst)
+        except OSError:
+            pass
+
+
+def _organize(srcs: dict, dests: list, *, dry_run: bool, lock_resolver_for_root=None, lock_resolver=None,
+              base: dict | None = None, delete_empty: bool = False) -> dict:
+    """Engine behind move/copy of entries. Validates everything first; on apply: copy images and
+    previews, write destination logs, rewrite moved-from source logs, then delete only unreferenced source files."""
+    stats = {"missing": 0, "images": 0, "previews": 0}
+    reserved: dict[str, set[str]] = {}
+    for dest in dests:
+        _plan_dest(dest, srcs, reserved, stats)
+    moving = any(d.image_mode == "move" for d in dests)
+    changed_sources: list[_SrcLog] = []
+    if moving:
+        for dest in dests:
+            if dest.image_mode == "move":
+                for src, entry in dest.items:
+                    src.remove.add(entry.chrono_seq)
+        changed_sources = [s for s in srcs.values() if s.remove]
+    doomed = [s for s in changed_sources if len(s.remove) >= len(s.entries)] if delete_empty else []
+    doomed_keys = {s.key for s in doomed}
+    for src in changed_sources:
+        if src.key not in doomed_keys:
+            src.new_text = _removal_text(src)
+
+    resolvers: dict = {}
+    locked_dest = None
+    for dest in dests:
+        lock = _resolver_for(dest.root, resolvers, lock_resolver_for_root, lock_resolver)(dest.dir)
+        if lock.get("locked") and locked_dest is None:
+            locked_dest = lock
+    locked_sources = []
+    for src in list(changed_sources) + [s for s in doomed if s not in changed_sources]:
+        lock = _resolver_for(src.root, resolvers, lock_resolver_for_root, lock_resolver)(src.path.parent)
+        if lock.get("locked"):
+            locked_sources.append({"root": src.root, "rel_log": src.rel, "lock": lock})
+
+    # images a surviving entry anywhere in the same folder still shows are never deleted
+    overrides: dict[str, tuple[str, list[str]]] = {}
+    for src in changed_sources:
+        overrides[src.key] = (os.path.normcase(str(src.path.parent)),
+                              [os.path.normcase(str(e.image_path)) for e in src.entries if e.chrono_seq not in src.remove and e.image_path is not None])
+    for src in doomed:
+        overrides[src.key] = (os.path.normcase(str(src.path.parent)), [])
+    for dest in dests:
+        overrides[os.path.normcase(str(dest.path))] = (os.path.normcase(os.path.realpath(str(dest.dir))), dest.final_paths)
+    refs_cache: dict[str, set[str]] = {}
+
+    def references(root_real: str, folder: Path) -> set[str]:
+        fkey = os.path.normcase(str(folder))
+        if fkey not in refs_cache:
+            refs: set[str] = set()
+            seen = set()
+            for log in _log_names_in_folder(root_real, folder):
+                lkey = os.path.normcase(str(log))
+                seen.add(lkey)
+                if lkey in overrides:
+                    refs.update(overrides[lkey][1])
+                    continue
+                try:
+                    parsed = _parse_log_text(log.read_bytes().decode("utf-8"), log, Path(root_real))[2]
+                except (OSError, ValueError):
+                    continue
+                refs.update(os.path.normcase(str(e.image_path)) for e in parsed if e.image_path is not None)
+            for lkey, (parent, paths) in overrides.items():
+                if lkey not in seen and parent == fkey:
+                    refs.update(paths)
+            refs_cache[fkey] = refs
+        return refs_cache[fkey]
+
+    kept = 0
+    deletions: list[Path] = []
+    for dest in dests:
+        for action in dest.actions:
+            img = action.get("delete")
+            if img is None:
+                continue
+            if os.path.normcase(str(img)) in references(action["src"].root, img.parent):
+                kept += 1
+            elif img not in deletions:
+                deletions.append(img)
+
+    entries_count = sum(len(d.items) for d in dests)
+    result = dict(base or {})
+    result.update({
+        "dry_run": bool(dry_run),
+        "entries_count": entries_count,
+        "images_count": stats["images"],
+        "previews_count": stats["previews"],
+        "missing_images": stats["missing"],
+        "kept_referenced_files": kept,
+        "dests": [{"root": d.root, "rel_log": d.rel, "created": d.existing is None, "entries": len(d.items),
+                   "folder_created": bool(d.create)} for d in dests],
+        "source_logs_updated": [{"root": s.root, "rel_log": s.rel, "removed": len(s.remove)}
+                                for s in changed_sources if s.key not in doomed_keys],
+        "source_logs_deleted": [{"root": s.root, "rel_log": s.rel} for s in doomed],
+        "locked": locked_dest is not None or bool(locked_sources),
+        "lock": locked_dest or {"locked": False, "reason": None, "detail": ""},
+        "locked_sources": locked_sources,
+        "can_apply": bool(entries_count and locked_dest is None and not locked_sources),
+        "applied": False,
+        "_invalidate": [],
+    })
+    if dry_run:
+        return result
+    if locked_dest is not None or locked_sources:
+        detail = (locked_dest or locked_sources[0]["lock"]).get("detail") or "A folder involved is in use."
+        raise PermissionError(detail)
+    if not entries_count:
+        return result
+
+    run = _Run()
+    try:
+        for dest in dests:  # Phase 2: folders, images, previews, destination logs
+            for folder in dest.create:
+                if folder in run.dirs:  # an earlier part of this run made the shared parent
+                    continue
+                os.mkdir(folder)
+                run.dirs.append(folder)
+            for action in dest.actions:
+                if action["copy"]:
+                    run.copy_new(*action["copy"])
+                if action["preview"]:
+                    pdir = os.path.join(str(dest.dir), PREVIEW_SUBDIR)
+                    if not _dest_previews_ok(dest.dir):
+                        raise ValueError("The destination's previews folder is a link or not a normal folder.")
+                    if not os.path.isdir(pdir):
+                        os.mkdir(pdir)
+                        run.dirs.append(pdir)
+                    run.copy_new(action["preview"][0], os.path.join(pdir, action["preview"][1]))
+            info = result["dests"][dests.index(dest)]
+            if dest.existing is not None:
+                run.restores.append((dest.path, dest.existing.text))
+                _atomic_write_text(dest.path, dest.text, exclusive=False)
+            else:
+                _atomic_write_text(dest.path, dest.text, exclusive=True)
+                run.files.append(str(dest.path))
+            result["_invalidate"].append(str(dest.path))
+        rewrites = [s for s in changed_sources if s.key not in doomed_keys]
+        for src in rewrites:  # Phase 3: remove the moved entries from their source logs
+            info = result["source_logs_updated"][rewrites.index(src)]
+            run.restores.append((src.path, src.text))
+            _atomic_write_text(src.path, src.new_text, exclusive=False)
+            result["_invalidate"].append(str(src.path))
+    except BaseException:
+        run.rollback()
+        raise
+    for src in doomed:  # last, so only after everything else succeeded
+        try:
+            os.unlink(src.path)
+            result["_invalidate"].append(str(src.path))
+        except OSError:
+            result["source_logs_deleted"][doomed.index(src)]["failed"] = True
+    removed_files = 0
+    for img in deletions:  # Phase 4: only after everything above succeeded
+        for victim in (_safe_source_preview(img), img):
+            if victim is None:
+                continue
+            try:
+                os.unlink(victim)
+                removed_files += 1 if victim is img else 0
+            except OSError:
+                continue
+    result["images_removed"] = removed_files
+    for folder in {os.path.normcase(str(s.path.parent)): s.path.parent for s in list(srcs.values())}.values():
+        _remove_empty_previews(folder)
+    result["applied"] = True
+    return result
+
+
+def _remove_empty_previews(folder) -> bool:
+    """Remove ``folder/previews`` when it is a plain empty folder, so an emptied folder does not look occupied."""
+    pdir = os.path.join(str(folder), PREVIEW_SUBDIR)
+    try:
+        if os.path.isdir(pdir) and not _is_link_like(pdir) and not os.listdir(pdir):
+            os.rmdir(pdir)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _default_label(dest_dir: Path, root_real: str) -> str:
+    return dest_dir.name or Path(root_real).name or "log"
+
+
+def transfer_log_entries(selections, dest_root, dest_rel_dir: str = "", *, dest_log_name: str = "log.html", mode: str = "copy",
+                         dry_run: bool = True, lock_resolver_for_root=None, delete_empty: bool = False) -> dict:
+    """Copy or move chosen entries (``(src_root, rel_log, entry_id, entry_index)``) with their images and previews."""
+    if mode not in ("copy", "move"):
+        raise ValueError("mode must be 'copy' or 'move'.")
+    name = _validate_single_name(dest_log_name, is_log=True)
+    root_real = os.path.realpath(str(dest_root))
+    dest_dir, create = _resolve_dest_dir(root_real, dest_rel_dir)
+    cache: dict = {}
+    picked, seen = [], set()
+    for sel in selections or []:
+        try:
+            src_root, rel_log, entry_id, entry_index = sel
+            entry_index = int(entry_index)
+        except (TypeError, ValueError):
+            raise ValueError("Each selection needs a log, an entry id and an entry index.") from None
+        src_root = os.path.realpath(str(src_root))
+        src = _load_src(src_root, rel_log, cache)
+        if not 0 <= entry_index < len(src.entries) or src.entries[entry_index].entry_id != entry_id:
+            raise LookupError(f"{src.rel} changed since it was loaded; reload the gallery and select again.")
+        if (src.key, entry_index) in seen:
+            continue
+        seen.add((src.key, entry_index))
+        picked.append((src, src.entries[entry_index]))
+    if not picked:
+        raise ValueError("Select at least one entry.")
+    dest_path = dest_dir / name
+    if any(os.path.normcase(str(dest_path)) == src.key for src, _ in picked):
+        raise ValueError("The destination log is one of the source logs; choose another log name or folder.")
+    picked.sort(key=lambda item: item[1].sort_key())
+    dest = _Dest(root_real, dest_dir, create, name, _default_label(dest_dir, root_real), picked, mode)
+    result = _organize(cache, [dest], dry_run=dry_run, lock_resolver_for_root=lock_resolver_for_root,
+                       base={"mode": mode}, delete_empty=bool(delete_empty))
+    info = result["dests"][0]
+    result.update(dest_rel_log=info["rel_log"], dest_created=info["created"], dest_root=root_real)
+    result["mode"] = mode
+    return result
+
+
+def _clean_alias_check(root_real: str, raw_rel: str, path: Path) -> None:
+    lexical = os.path.normpath(os.path.join(root_real, str(raw_rel or "").strip()))
+    if _is_link_like(lexical) or os.path.normcase(os.path.realpath(lexical)) != os.path.normcase(lexical):
+        raise ValueError("Links and junctions are never renamed or deleted.")
+
+
+def _rename_in_place(old: Path, new: Path) -> None:
+    if os.path.normcase(str(old)) == os.path.normcase(str(new)):  # case-only rename: go through a free sibling name
+        tmp = old.with_name(f".tmp_rename_{os.getpid()}_{uuid.uuid4().hex}")
+        os.rename(old, tmp)
+        try:
+            os.rename(tmp, new)
+        except BaseException:
+            os.rename(tmp, old)
+            raise
+    else:
+        os.rename(old, new)
+
+
+def _rename_common(kind: str, root_real: str, old: Path, clean: str, resolver, dry_run: bool) -> dict:
+    target = old.with_name(clean)
+    if target.name == old.name:
+        return {"dry_run": bool(dry_run), "no_change": True, "can_rename": False, "renamed": False,
+                "locked": False, "lock": {"locked": False, "reason": None, "detail": ""}, "target": target}
+    if os.path.lexists(target) and os.path.normcase(str(target)) != os.path.normcase(str(old)):
+        raise FileExistsError(f"'{clean}' already exists here; choose another name.")
+    lock = resolver(old if kind == "folder" else old.parent)
+    if not lock.get("locked") and kind == "folder":
+        lock = resolver(target)
+    locked = bool(lock.get("locked"))
+    if locked and not dry_run:
+        raise PermissionError(lock.get("detail") or "This folder is in use.")
+    return {"dry_run": bool(dry_run), "no_change": False, "locked": locked, "lock": lock, "can_rename": not locked,
+            "renamed": False, "target": target}
+
+
+def rename_log_file(outputs_root, rel_log: str, new_name: str, *, dry_run: bool = True, lock_resolver=None) -> dict:
+    """Rename one Nexfocus log in place (same folder, never a move)."""
+    root_real = os.path.realpath(str(outputs_root))
+    log_path = resolve_under_outputs_root(root_real, rel_log)
+    _clean_alias_check(root_real, rel_log, log_path)
+    if _has_excluded_component(root_real, log_path):
+        raise ValueError("Previews and staging folders are not served here.")
+    if not is_nexfocus_log(log_path):
+        raise ValueError("Not a Nexfocus log.")
+    clean = _validate_single_name(new_name, is_log=True)
+    resolver = _make_lock_resolver(root_real, lock_resolver)
+    plan = _rename_common("log", root_real, log_path, clean, resolver, dry_run)
+    target = plan.pop("target")
+    result = {"old_rel_log": _rel_posix(root_real, log_path), "new_rel_log": _rel_posix(root_real, target)}
+    result.update(plan)
+    if dry_run or plan["no_change"]:
+        return result
+    _rename_in_place(log_path, target)
+    result["renamed"] = True
+    return result
+
+
+def rename_log_folder(outputs_root, rel_dir: str, new_name: str, *, dry_run: bool = True, lock_resolver=None) -> dict:
+    """Rename one sub-folder in place (same parent, never a move). The workspace folder itself is never renamed."""
+    root_real = os.path.realpath(str(outputs_root))
+    folder = resolve_under_outputs_root(root_real, rel_dir)
+    _clean_alias_check(root_real, rel_dir, folder)
+    if not folder.is_dir():
+        raise ValueError("Folder not found.")
+    if is_excluded_subdir_name(folder.name) or _has_excluded_component(root_real, folder / "_"):
+        raise ValueError("Previews and staging folders cannot be renamed here.")
+    clean = _validate_single_name(new_name)
+    resolver = _make_lock_resolver(root_real, lock_resolver)
+    plan = _rename_common("folder", root_real, folder, clean, resolver, dry_run)
+    target = plan.pop("target")
+    affected = 0
+    if not plan["no_change"]:
+        affected = sum(1 for p in _iter_log_files(str(folder)) if is_nexfocus_log(Path(p)))
+    result = {"old_rel_dir": _rel_posix(root_real, folder), "new_rel_dir": _rel_posix(root_real, target), "affected_logs": affected}
+    result.update(plan)
+    if dry_run or plan["no_change"]:
+        return result
+    _rename_in_place(folder, target)
+    result["renamed"] = True
+    return result
+
+
+def delete_empty_log(outputs_root, rel_log: str, *, dry_run: bool = True, lock_resolver=None, any_log: bool = False) -> dict:
+    """Delete one Nexfocus log. Only a log with no entries unless ``any_log``; image files are never touched either way."""
+    root_real = os.path.realpath(str(outputs_root))
+    log_path = resolve_under_outputs_root(root_real, rel_log)
+    _clean_alias_check(root_real, rel_log, log_path)
+    if _has_excluded_component(root_real, log_path):
+        raise ValueError("Previews and staging folders are not served here.")
+    if not is_nexfocus_log(log_path):
+        raise ValueError("Not a Nexfocus log.")
+    src = _SrcLog(root_real, log_path)
+    lock = _make_lock_resolver(root_real, lock_resolver)(log_path.parent)
+    locked = bool(lock.get("locked"))
+    empty = not src.entries
+    result = {"rel_log": src.rel, "dry_run": bool(dry_run), "entries_count": len(src.entries), "empty": empty, "locked": locked,
+              "lock": lock, "can_delete": bool((empty or any_log) and not locked), "deleted": False}
+    if dry_run:
+        return result
+    if not empty and not any_log:
+        raise ValueError("This log still has images; only empty logs are deleted.")
+    if locked:
+        raise PermissionError(lock.get("detail") or "This log's folder is in use.")
+    os.unlink(log_path)
+    if empty:
+        _remove_empty_previews(log_path.parent)
+    result["deleted"] = True
+    return result
+
+
+def delete_log_folder(outputs_root, rel_dir: str, *, dry_run: bool = True, confirm: bool = False, lock_resolver=None) -> dict:
+    """Delete one sub-folder and everything in it. This is the one operation that deletes images, so applying needs ``confirm``."""
+    root_real = os.path.realpath(str(outputs_root))
+    folder = resolve_under_outputs_root(root_real, rel_dir)
+    _clean_alias_check(root_real, rel_dir, folder)
+    if not folder.is_dir():
+        raise ValueError("Folder not found.")
+    if os.path.normcase(str(folder)) == os.path.normcase(root_real):
+        raise ValueError("The workspace folder itself is never deleted.")
+    if is_excluded_subdir_name(folder.name) or _has_excluded_component(root_real, folder / "_"):
+        raise ValueError("Previews and staging folders cannot be deleted here.")
+    files = images = logs = 0
+    for dirpath, dirnames, filenames in os.walk(str(folder)):
+        for name in list(dirnames):
+            if _is_link_like(os.path.join(dirpath, name)):
+                raise ValueError("This folder contains a link or junction; remove that by hand first.")
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if _is_link_like(full):
+                raise ValueError("This folder contains a link; remove that by hand first.")
+            files += 1
+            if any(is_excluded_subdir_name(part) for part in Path(dirpath).relative_to(folder).parts):
+                continue  # previews and staging copies are not the images
+            if os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS:
+                images += 1
+            elif name.lower().endswith(".html") and is_nexfocus_log(Path(full)):
+                logs += 1
+    lock = _make_lock_resolver(root_real, lock_resolver)(folder)
+    locked = bool(lock.get("locked"))
+    result = {"rel_dir": _rel_posix(root_real, folder), "dry_run": bool(dry_run), "files": files, "images": images, "logs": logs,
+              "locked": locked, "lock": lock, "can_delete": not locked, "deleted": False}
+    if dry_run:
+        return result
+    if locked:
+        raise PermissionError(lock.get("detail") or "This folder is in use.")
+    if not confirm:
+        raise ValueError("Deleting a folder needs confirmation.")
+    import shutil
+    shutil.rmtree(str(folder))
+    result["deleted"] = True
+    return result

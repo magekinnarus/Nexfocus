@@ -105,8 +105,8 @@ nex-log-panel input[type="range"] { accent-color: #ecaf5c; vertical-align: middl
 .nlp-spacer { flex: 1 1 auto; }
 
 .nlp-gallery-scroll { max-height: 78vh; overflow: auto; padding-right: 4px; }
-.nlp-group-title { margin: 14px 0 8px; color: #ecaf5c; font-size: 13px; }
-.nlp-group-title:first-child { margin-top: 0; }
+.nlp-group-title { margin: 14px 0 8px; padding-top: 8px; border-top: 1px solid rgba(236, 175, 92, 0.45); color: #ecaf5c; font-size: 13px; }
+.nlp-group-title:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
 
 .nlp-cards { display: grid; gap: 10px; align-items: start; grid-template-columns: repeat(auto-fill, minmax(var(--nlp-card-size, 220px), 1fr)); }
 .nlp-gallery.is-same-scale .nlp-cards { display: flex; flex-wrap: wrap; align-items: flex-start; }
@@ -120,7 +120,7 @@ nex-log-panel input[type="range"] { accent-color: #ecaf5c; vertical-align: middl
 
 .nlp-media {
   position: relative; width: 100%; border-radius: 8px; overflow: hidden; background: #05080f;
-  aspect-ratio: 4 / 5; display: flex; align-items: center; justify-content: center;
+  aspect-ratio: 4 / 5; display: flex; align-items: flex-start; justify-content: center;
 }
 .nlp-gallery.is-natural .nlp-media { aspect-ratio: auto; }
 .nlp-media img { display: block; width: 100%; height: 100%; object-fit: contain; }
@@ -250,3 +250,43 @@ nex-log-panel button.nlp-kw-pill.is-active { background: #ecaf5c !important; col
 
 /* hidden folders (shown on request) */
 .nlp-log.is-hidden-item { opacity: 0.5; border-style: dotted; }
+
+/* organize (W03c2): card pick box, move, rename and delete panels */
+.nlp-org {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px;
+  border: 1px solid rgba(236, 175, 92, 0.35); background: rgba(10, 15, 28, 0.75);
+}
+.nlp-org[hidden] { display: none; }
+.nlp-org p { margin: 0; font-size: 12px; }
+.nlp-org label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.nlp-org label.nlp-check { flex-direction: row; align-items: center; }
+.nlp-org code { background: rgba(120, 132, 160, 0.18); padding: 0 5px; border-radius: 4px; color: #e6edfb; }
+nex-log-panel .nlp-org input[type="text"], nex-log-panel .nlp-org select { width: 100%; box-sizing: border-box; }
+nex-log-panel input.nlp-card-pick {
+  position: absolute; right: 6px; top: 6px; width: 18px; height: 18px; margin: 0; z-index: 2; cursor: pointer;
+  accent-color: #ecaf5c; opacity: 0.8;
+}
+nex-log-panel input.nlp-card-pick:hover, nex-log-panel input.nlp-card-pick:checked { opacity: 1; }
+.nlp-card.is-picked { border-color: #7fe3a1; box-shadow: 0 0 0 2px rgba(127, 227, 161, 0.22); }
+.nlp-card.is-picked.is-compared { border-color: #ecaf5c; }
+/* lane: loaded folders and logs, the place to move ticked images */
+.nlp-lane {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 10px; max-height: 26vh; overflow: auto;
+  border: 1px solid rgba(127, 227, 161, 0.35); background: rgba(127, 227, 161, 0.05);
+}
+.nlp-lane { flex: 0 0 auto; }
+.nlp-lane[hidden] { display: none; }
+.nlp-main > .nlp-org, .nlp-main > .nlp-toolbar { flex: 0 0 auto; }
+.nlp-card { user-select: none; -webkit-user-select: none; }
+.nlp-lane-groups { display: flex; flex-wrap: wrap; gap: 8px; }
+.nlp-lane-folder { display: flex; flex-direction: column; gap: 4px; padding: 5px 8px; border-radius: 8px; border: 1px solid rgba(120, 132, 160, 0.4); min-width: 0; }
+.nlp-lane-fhead, .nlp-lane-log { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+.nlp-lane-logs { display: flex; flex-direction: column; gap: 3px; padding-left: 14px; }
+.nlp-lane-name { font-weight: 600; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nlp-lane-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 12px; }
+nex-log-panel .nlp-lane button[disabled] { opacity: 0.4; cursor: default; }
+nex-log-panel button.nlp-btn[hidden] { display: none !important; }
+
+/* log thumbnails: the first previewed image stands for the log */
+.nlp-thumb { width: 56px; height: 56px; flex: 0 0 auto; object-fit: cover; border-radius: 6px; background: #05080f; border: 1px solid rgba(120, 132, 160, 0.3); }
+.nlp-thumb.is-small { width: 26px; height: 26px; border-radius: 4px; }

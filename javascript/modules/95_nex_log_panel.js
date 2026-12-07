@@ -143,6 +143,24 @@
         return log.root_id && log.root_id !== 'main' ? log.root_id + '::' : '';
     }
 
+    function scopeSpec(rootId, rel) { return !rootId || rootId === 'main' ? rel : rootId + '::' + rel; }
+    function splitSpec(spec) {
+        const s = String(spec || '');
+        const i = s.indexOf('::');
+        return i < 0 ? { prefix: '', rel: s } : { prefix: s.slice(0, i + 2), rel: s.slice(i + 2) };
+    }
+    function baseName(rel) { return String(rel || '').split('/').pop(); }
+    /** The file name of a (possibly workspace-scoped, ``r_xxxx::folder/x.html``) log path. */
+    function logFile(spec) { return baseName(splitSpec(spec).rel); }
+    /** A scoped path after the folder ``oldRel`` was renamed to ``newRel`` (both scoped): paths inside it follow. */
+    function remapSpec(spec, oldRel, newRel) {
+        const s = splitSpec(spec); const o = splitSpec(oldRel); const n = splitSpec(newRel);
+        if (s.prefix !== o.prefix) return spec;
+        if (s.rel === o.rel) return n.prefix + n.rel;
+        return s.rel.startsWith(o.rel + '/') ? n.prefix + n.rel + s.rel.slice(o.rel.length) : spec;
+    }
+    function entryPickId(entry) { return String(entry.source_log) + '#' + String(entry.entry_index); }
+
     /** Stable sort of entries. `sort`: log | model | time | seed | area | keywords. `reverse` flips the result. */
     function sortEntries(entries, sort, reverse, keys) {
         if (sort === 'keywords' && keys && keys.length) {
@@ -233,6 +251,12 @@
         return entry.preview_url + (cacheBuster ? '&v=' + encodeURIComponent(cacheBuster) : '');
     }
 
+    /** A small picture standing for a log (its first image with a preview), so dated names say what is inside. */
+    function thumbHtml(log, cacheBuster, small) {
+        if (!log || !log.thumb_url) return '';
+        return `<img class="nlp-thumb${small ? ' is-small' : ''}" loading="lazy" src="${escapeHtml(log.thumb_url + (cacheBuster ? '&v=' + encodeURIComponent(cacheBuster) : ''))}" alt="" draggable="false">`;
+    }
+
     function lockLabel(lock) {
         if (!lock || !lock.locked) return '';
         return { running: 'RUNNING', queued: 'QUEUED', designated: 'ACTIVE OUTPUT' }[lock.reason] || 'LOCKED';
@@ -284,6 +308,7 @@
             escapeHtml, dimsText, sortEntries, filterByResolution, groupEntries, effectiveSameScale,
             sameScaleWidth, previewSrc, lockLabel, compareItemFor, backfillTargetFor, rawLogUrl, groupLogsByRoot, computeResolutions,
             normalizePromptForKeywords, parseKeywordSpec, matchEntryKeywords, filterEntriesByKeywords, keywordPillModel, entryLogFolderSpec,
+            scopeSpec, splitSpec, remapSpec, entryPickId,
         };
     }
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -336,10 +361,11 @@
                 sort: 'log', reverse: false, group: 'none', resolution: 'all',
                 layout: 'uniform', size: 220, scale: 30,
                 captions: { model: true, prompt: false, filename: false, source: false },
-                compare: [], notice: '',
+                notice: '',
                 kw: { open: false, text: '', keys: [], onlyMatched: false, matchMode: 'all', pill: null },
                 unloggedFolders: [], syncPlan: null, fixPlan: null,
                 hidden: loadHidden(), showHidden: false,
+                picked: new Set(), anchorKey: null, orgPlans: { transfer: null, rename: null, empty: null, delete: null },
             };
             this._kwCache = null;
             this.pollTimer = null;
@@ -347,7 +373,6 @@
             this._portaling = false;  // true while the element is moved between its tab slot and the full-screen host
             this._anchor = null;
             this._fsHost = null;
-            this.onCompareClosed = () => { this.state.compare = []; this.renderGallery(); };
             this.onKeydown = (event) => this.handleKeydown(event);
         }
 
@@ -359,7 +384,6 @@
             this.addEventListener('click', (event) => this.handleClick(event));
             this.addEventListener('change', (event) => this.handleChange(event));
             this.addEventListener('input', (event) => this.handleInput(event));
-            window.addEventListener('nex-compare:closed', this.onCompareClosed);
             document.addEventListener('keydown', this.onKeydown);
             // The list is scanned when the tab is shown and the list is missing or older than LIST_MAX_AGE_MS, so an
             // Output Folder change shows up on the next visit. Never on a timer: a rescan walks the whole outputs tree,
@@ -378,7 +402,6 @@
             if (this._portaling) return;
             document.body.classList.remove('nlp-fullscreen-open');
             document.removeEventListener('keydown', this.onKeydown);
-            window.removeEventListener('nex-compare:closed', this.onCompareClosed);
             window.clearInterval(this.pollTimer);
             window.clearTimeout(this.noticeTimer);
             if (this.observer) this.observer.disconnect();
@@ -407,7 +430,11 @@
                             <span class="nlp-muted" data-role="checked-count"></span>
                         </div>
                         <button type="button" class="nlp-btn nlp-primary nlp-wide" data-act="backfill-selected" title="Create 1024px previews for checked logs and their folders">Create Previews (Selected)</button>
-                        <button type="button" class="nlp-btn nlp-wide" data-act="clean-selected" title="Remove log entries whose image file is gone, from the checked logs (a backup is kept)">Clean Missing (Selected)</button>
+                        <button type="button" class="nlp-btn nlp-wide" data-act="clean-selected" title="Remove log entries whose image file is gone, from the checked logs">Clean Missing (Selected)</button>
+                        <button type="button" class="nlp-btn nlp-wide" data-act="empty-open" title="Delete logs that have no images left in them (checked logs, or every empty log in the list when none is checked)">Delete Empty Logs</button>
+                        <div class="nlp-org nlp-empty" data-role="org-empty" hidden></div>
+                        <div class="nlp-org nlp-rename" data-role="org-rename" hidden></div>
+                        <div class="nlp-org nlp-delete" data-role="org-delete" hidden></div>
                         <div class="nlp-clean" data-role="clean" hidden></div>
                         <div class="nlp-sync" data-role="sync" hidden></div>
                         <div class="nlp-fix" data-role="fix" hidden></div>
@@ -457,11 +484,15 @@
                                 <label class="nlp-check"><input type="checkbox" data-caption="source"> Source</label>
                             </span>
                             <span class="nlp-spacer"></span>
-                            <button type="button" class="nlp-btn nlp-primary" data-act="open-compare" data-role="compare-btn" disabled>Compare (0/4)</button>
-                            <button type="button" class="nlp-btn" data-act="clear-compare">Clear Compare</button>
+                            <button type="button" class="nlp-btn" data-act="pick-visible" title="Select every image shown in the gallery">Select Visible</button>
+                            <button type="button" class="nlp-btn" data-act="pick-clear" disabled>Clear Sel</button>
+                            <span class="nlp-muted" data-role="pick-count"></span>
+                            <button type="button" class="nlp-btn nlp-primary" data-act="open-compare" data-role="compare-btn" title="Compare the selected images side by side (select up to 4)" disabled>Compare (0/4)</button>
                             <button type="button" class="nlp-btn" data-act="clear-gallery" title="Remove the loaded images from the gallery (logs and files are not changed)">Clear</button>
                             <span class="nlp-badge" data-role="loaded-count"></span>
                         </div>
+                        <div class="nlp-lane" data-role="lane" hidden></div>
+                        <div class="nlp-org nlp-transfer" data-role="org-transfer" hidden></div>
                         <p class="nlp-notice" data-role="notice"></p>
                         <div class="nlp-gallery-scroll"><div data-role="gallery"></div></div>
                     </section>
@@ -474,6 +505,7 @@
             this.renderSync();
             this.renderFix();
             this.renderKeywordPanel();
+            this.updatePickUI();
         }
 
         syncSizeControl() {
@@ -501,6 +533,11 @@
 
         handleInput(event) {
             const target = event.target;
+            if (target.dataset && target.dataset.orgPanel) {
+                const plan = this.planFor(target.dataset.orgPanel);
+                if (plan && target.type === 'text') plan[target.dataset.field] = target.value;
+                return;
+            }
             if (target.matches('[data-role="filter"]')) {
                 this.state.filter = target.value;
                 this.renderList();
@@ -522,6 +559,7 @@
         handleChange(event) {
             const target = event.target;
             const role = target.dataset && target.dataset.role;
+            if (target.dataset && target.dataset.orgPanel) { this.orgChange(target); return; }
             if (target.dataset && target.dataset.logCheck !== undefined) {
                 if (target.checked) this.state.checked.add(target.dataset.logCheck); else this.state.checked.delete(target.dataset.logCheck);
                 this.updateCheckedCount();
@@ -563,7 +601,7 @@
                 return;
             }
             const card = event.target.closest('.nlp-card');
-            if (card && !event.target.closest('a, button')) this.toggleCompare(card.dataset.key);
+            if (card && !event.target.closest('a, button, input')) this.pickByClick(card.dataset.key, event);
         }
 
         runAction(act, node, event) {
@@ -583,12 +621,21 @@
             } else if (act === 'load-log') this.loadLogs([logRel]);
             else if (act === 'load-checked') this.loadLogs(this.state.logs.filter((l) => this.state.checked.has(l.rel_log)).map((l) => l.rel_log));
             else if (act === 'cancel-backfill') this.cancelBackfill();
-            else if (act === 'compare') { event.stopPropagation(); this.toggleCompare(node.closest('.nlp-card').dataset.key); }
             else if (act === 'stage') { event.stopPropagation(); this.stageEntry(node); }
+            else if (act === 'pick-visible') this.pickVisible();
+            else if (act === 'pick-clear') this.pickClear();
+            else if (act === 'lane-select') this.laneSelect(node.dataset.kind, node.dataset.target || '');
+            else if (act === 'lane-move') this.openTransfer({ kind: node.dataset.kind, target: node.dataset.target || '' });
+            else if (act === 'lane-new') this.openTransfer({ kind: 'new' });
+            else if (act === 'delete-open') this.openDelete(node.dataset.kind, node.dataset.target || '');
+            else if (act === 'rename-open') this.openRename(node.dataset.kind, node.dataset.target || '');
+            else if (act === 'empty-open') this.openEmpty();
+            else if (act === 'org-check') this.checkOrg(node.dataset.panel);
+            else if (act === 'org-confirm') this.applyOrg(node.dataset.panel);
+            else if (act === 'org-close') this.closeOrg(node.dataset.panel);
             else if (act === 'open-compare') this.openCompare();
-            else if (act === 'clear-compare') { this.state.compare = []; this.renderGallery(); }
             else if (act === 'clear-gallery') {
-                Object.assign(this.state, { entries: [], resolutions: [], loadedLogs: [], compare: [], galleryError: '', resolution: 'all' });
+                Object.assign(this.state, { entries: [], resolutions: [], loadedLogs: [], picked: new Set(), anchorKey: null, galleryError: '', resolution: 'all' });
                 this.renderResolutionOptions();
                 this.renderGallery();
             }
@@ -786,13 +833,14 @@
                 const goneBadge = gone > 0
                     ? `<span class="nlp-badge is-warn" title="${gone} of this log's ${Number(log.entries_count) || 0} entries point to image files that are missing from disk (deleted or moved)">${gone} missing</span>` : '';
                 const legacyBadge = log.chronological === false
-                    ? '<span class="nlp-badge is-warn" title="Entries are newest-first or out of order; Fix Order rewrites them chronologically (a backup is kept)">legacy order</span>' : '';
+                    ? '<span class="nlp-badge is-warn" title="Entries are newest-first or out of order; Fix Order rewrites them chronologically">legacy order</span>' : '';
                 const folderSpec = entryLogFolderSpec(log);
                 const hid = this.isHidden(folderSpec);
                 return `
                     <div class="nlp-log${hid ? ' is-hidden-item' : ''}">
                         <label class="nlp-log-name" title="${escapeHtml(log.rel_log)}">
                             <input type="checkbox" data-log-check="${escapeHtml(log.rel_log)}"${this.state.checked.has(log.rel_log) ? ' checked' : ''}>
+                            ${thumbHtml(log, this.state.cacheBuster)}
                             <span>${escapeHtml(log.display_path || log.rel_log)}</span>
                         </label>
                         <div class="nlp-log-badges">
@@ -806,8 +854,10 @@
                         <div class="nlp-log-actions">
                             <button type="button" class="nlp-mini" data-act="load-log" data-log="${escapeHtml(log.rel_log)}">Load</button>
                             <button type="button" class="nlp-mini" data-act="backfill-log" data-log="${escapeHtml(log.rel_log)}" title="Create previews for this log's folder">Previews</button>
-                            ${gone > 0 ? `<button type="button" class="nlp-mini" data-act="clean-log" data-log="${escapeHtml(log.rel_log)}" title="Remove the ${gone} entries whose image is missing (a backup is kept)">Clean</button>` : ''}
-                            ${log.chronological === false ? `<button type="button" class="nlp-mini" data-act="fix-open" data-log="${escapeHtml(log.rel_log)}" title="Rewrite this log in chronological order (a backup is kept)">Fix Order</button>` : ''}
+                            ${gone > 0 ? `<button type="button" class="nlp-mini" data-act="clean-log" data-log="${escapeHtml(log.rel_log)}" title="Remove the ${gone} entries whose image is missing">Clean</button>` : ''}
+                            ${log.chronological === false ? `<button type="button" class="nlp-mini" data-act="fix-open" data-log="${escapeHtml(log.rel_log)}" title="Rewrite this log in chronological order">Fix Order</button>` : ''}
+                            <button type="button" class="nlp-mini" data-act="rename-open" data-kind="log" data-target="${escapeHtml(log.rel_log)}" title="Rename this log file in place (it stays in this folder)">Rename</button>
+                            <button type="button" class="nlp-mini" data-act="delete-open" data-kind="log" data-target="${escapeHtml(log.rel_log)}" title="Delete this log file (the images stay)">Delete</button>
                             <a class="nlp-mini" href="${escapeHtml(rawLogUrl(log.rel_log))}" target="_blank" rel="noopener">Raw</a>
                             <button type="button" class="nlp-mini" data-act="hide-folder" data-folder="${escapeHtml(folderSpec)}" title="${hid ? 'Show this folder in the list again' : 'Hide this folder (all its logs) from the list; files are not touched'}">${hid ? 'Unhide' : 'Hide'}</button>
                         </div>
@@ -833,9 +883,11 @@
                         <div class="nlp-log-actions">
                             <button type="button" class="nlp-mini" data-act="load-folder" data-folder="${escapeHtml(spec)}" title="Load every log in this folder">Load Folder</button>
                             <button type="button" class="nlp-mini" data-act="check-folder" data-folder="${escapeHtml(spec)}" title="Check every log in this folder">Check</button>
+                            ${splitSpec(spec).rel ? `<button type="button" class="nlp-mini" data-act="rename-open" data-kind="folder" data-target="${escapeHtml(spec)}" title="Rename this folder in place (it stays where it is)">Rename</button>
+                            <button type="button" class="nlp-mini" data-act="delete-open" data-kind="folder" data-target="${escapeHtml(spec)}" title="Delete this folder and everything in it (asks first)">Delete</button>` : ''}
                             <button type="button" class="nlp-mini" data-act="hide-folder" data-folder="${escapeHtml(spec)}" title="Hide this folder from the list (files are not touched)">${this.isHidden(spec) ? 'Unhide' : 'Hide'}</button>
                             ${noPreview > 0 ? `<button type="button" class="nlp-mini" data-act="backfill-folder" data-folder="${escapeHtml(spec)}" title="Create the missing previews for this folder">Previews</button>` : ''}
-                            ${gone > 0 ? `<button type="button" class="nlp-mini" data-act="clean-folder" data-folder="${escapeHtml(spec)}" title="Remove the entries whose image is missing, from every log in this folder (a backup is kept)">Clean Missing</button>` : ''}
+                            ${gone > 0 ? `<button type="button" class="nlp-mini" data-act="clean-folder" data-folder="${escapeHtml(spec)}" title="Remove the entries whose image is missing, from every log in this folder">Clean Missing</button>` : ''}
                             ${unlogged > 0 ? `<button type="button" class="nlp-mini" data-act="sync-open" data-folder="${escapeHtml(spec)}" title="Add the ${unlogged} unlogged images to a log from their embedded metadata">Add Unlogged</button>` : ''}
                         </div>
                     </div>`;
@@ -880,6 +932,8 @@
                         </div>
                         <div class="nlp-log-actions">
                             <button type="button" class="nlp-mini" data-act="sync-open" data-folder="${escapeHtml(folder.folder)}" title="Create a log for these images from their embedded metadata">Create Log</button>
+                            ${splitSpec(folder.folder).rel ? `<button type="button" class="nlp-mini" data-act="rename-open" data-kind="folder" data-target="${escapeHtml(folder.folder)}" title="Rename this folder in place (it stays where it is)">Rename</button>
+                            <button type="button" class="nlp-mini" data-act="delete-open" data-kind="folder" data-target="${escapeHtml(folder.folder)}" title="Delete this folder and everything in it (asks first)">Delete</button>` : ''}
                             <button type="button" class="nlp-mini" data-act="hide-folder" data-folder="${escapeHtml(folder.folder)}" title="${hid ? 'Show this folder again' : 'Hide this folder from the list (files are not touched)'}">${hid ? 'Unhide' : 'Hide'}</button>
                         </div>
                     </div>`;
@@ -1017,7 +1071,6 @@
             if (this.state.loadedLogs.some(mine)) {
                 this.state.loadedLogs = this.state.loadedLogs.filter((rel) => !mine(rel));
                 this.state.entries = this.state.entries.filter((e) => !mine(e.source_log));
-                this.state.compare = this.state.compare.filter((key) => this.state.entries.some((e) => e._key === key));
                 this.renderResolutionOptions();
                 this.renderGallery();
             }
@@ -1074,7 +1127,7 @@
             node.innerHTML = `
                 <strong>Clean missing entries</strong>
                 <ul class="nlp-clean-list">${lines}</ul>
-                <p class="nlp-muted">The original of each cleaned log is saved beside it as <code>log.html.bak</code> first. Image files are never touched.</p>
+                <p class="nlp-muted">Image files are never touched.</p>
                 ${orphanCount > 0 ? `<label class="nlp-check"><input type="checkbox" data-role="clean-orphans"${plan.orphans ? ' checked' : ''}> Also remove ${orphanCount} orphan preview file${orphanCount === 1 ? '' : 's'}</label>` : ''}
                 ${plan.error ? `<p class="nlp-error">${escapeHtml(plan.error)}</p>` : ''}
                 <div class="nlp-af-actions">
@@ -1091,12 +1144,11 @@
             plan.busy = true; plan.error = '';
             this.renderClean();
             try {
-                const out = await postJson('/clean-missing', { logs: targets, dry_run: false, clean_orphan_previews: !!plan.orphans, create_backup: true });
+                const out = await postJson('/clean-missing', { logs: targets, dry_run: false, clean_orphan_previews: !!plan.orphans, create_backup: false });
                 this.state.cleanPlan = { done: out };
                 this.renderClean();
                 await this.refreshList();
-                const cleaned = new Set((out.results || []).filter((r) => r.rewritten).map((r) => r.rel_log));
-                if (this.state.loadedLogs.some((rel) => cleaned.has(rel))) await this.loadLogs(this.state.loadedLogs, true);
+                await this.focusLogs(targets);
             } catch (error) {
                 plan.busy = false; plan.error = error.message;
                 this.renderClean();
@@ -1126,7 +1178,7 @@
             sp.busy = true; sp.error = '';
             this.renderSync();
             try {
-                sp.plan = await postJson('/sync-unlogged', { folder: sp.folder, target_log: sp.targetLog, dry_run: true, include_no_metadata: sp.includeNoMeta, create_backup: true });
+                sp.plan = await postJson('/sync-unlogged', { folder: sp.folder, target_log: sp.targetLog, dry_run: true, include_no_metadata: sp.includeNoMeta, create_backup: false });
             } catch (error) {
                 sp.error = error.message;
             }
@@ -1169,7 +1221,7 @@
                     <p class="nlp-muted">${Number(plan.with_metadata) || 0} with metadata${without ? ' · ' + without + ' without metadata' + (!sp.includeNoMeta && skipped ? ' (skipped: ' + skipped + (without > 5 ? ', …' : '') + ')' : '') : ''}</p>
                     ${without ? `<label class="nlp-check"><input type="checkbox" data-role="sync-no-meta"${sp.includeNoMeta ? ' checked' : ''}> Include ${without} image${without === 1 ? '' : 's'} without metadata (minimal entries)</label>` : ''}
                     <label class="nlp-check"><input type="checkbox" data-role="sync-previews"${sp.previews ? ' checked' : ''}> Also create previews right after</label>
-                    ${plan.mode === 'append' ? '<p class="nlp-muted">The original log is saved beside it as <code>.bak</code> first. Image files are never touched.</p>' : ''}
+                    <p class="nlp-muted">Image files are never touched.</p>
                     ${plan.locked ? `<p class="nlp-warn">In use, cannot change: ${escapeHtml((plan.lock && plan.lock.detail) || '')}</p>` : ''}`;
             }
             const can = !!(plan && plan.can_apply && !sp.busy);
@@ -1192,12 +1244,12 @@
             sp.busy = true; sp.error = '';
             this.renderSync();
             try {
-                const out = await postJson('/sync-unlogged', { folder: sp.folder, target_log: sp.targetLog, dry_run: false, include_no_metadata: sp.includeNoMeta, create_backup: true });
+                const out = await postJson('/sync-unlogged', { folder: sp.folder, target_log: sp.targetLog, dry_run: false, include_no_metadata: sp.includeNoMeta, create_backup: false });
                 sp.busy = false;
                 sp.done = out;
                 this.renderSync();
                 await this.refreshList();
-                if (out.rel_log && this.state.loadedLogs.includes(out.rel_log)) await this.loadLogs(this.state.loadedLogs, true);
+                if (out.rel_log) await this.focusLogs([out.rel_log]);
                 if (sp.previews && out.rel_log) await this.startBackfill([out.rel_log]);
             } catch (error) {
                 sp.busy = false; sp.error = error.message;
@@ -1242,7 +1294,7 @@
             node.innerHTML = `
                 <strong>Fix log order</strong>
                 <ul class="nlp-clean-list">${lines}</ul>
-                <p class="nlp-muted">The original is saved beside the log as <code>.bak</code> first. Images and previews are never touched.</p>
+                <p class="nlp-muted">Images and previews are never touched.</p>
                 ${plan.error ? `<p class="nlp-error">${escapeHtml(plan.error)}</p>` : ''}
                 <div class="nlp-af-actions">
                     <button type="button" class="nlp-btn nlp-primary" data-act="fix-confirm"${doable.length && !plan.busy ? '' : ' disabled'}>Fix ${doable.length} log${doable.length === 1 ? '' : 's'}</button>
@@ -1258,16 +1310,379 @@
             plan.busy = true; plan.error = '';
             this.renderFix();
             try {
-                const out = await postJson('/fix-chronological', { logs: targets, dry_run: false, create_backup: true });
+                const out = await postJson('/fix-chronological', { logs: targets, dry_run: false, create_backup: false });
                 this.state.fixPlan = { done: out };
                 this.renderFix();
                 await this.refreshList();
-                const fixed = new Set((out.results || []).filter((r) => r.rewritten).map((r) => r.rel_log));
-                if (this.state.loadedLogs.some((rel) => fixed.has(rel))) await this.loadLogs(this.state.loadedLogs, true);
+                await this.focusLogs(targets);
             } catch (error) {
                 plan.busy = false; plan.error = error.message;
                 this.renderFix();
             }
+        }
+
+        // ---- organize: move/copy selected entries, rename in place, merge, split --------------
+
+        planFor(panel) { return this.state.orgPlans[panel] || null; }
+
+        rootChoices() { return (this.state.roots || []).filter((r) => r.exists !== false && !r.conflict); }
+
+        folderChoices(rootId) {
+            const set = new Set();
+            const add = (spec) => { const parts = splitSpec(spec); if (parts.rel && (parts.prefix ? parts.prefix.slice(0, -2) : 'main') === rootId) set.add(parts.rel); };
+            this.state.logs.forEach((l) => add(entryLogFolderSpec(l)));
+            (this.state.unloggedFolders || []).forEach((f) => add(f.folder));
+            return Array.from(set).sort();
+        }
+
+        entryPicked(entry) { return this.state.picked.has(entryPickId(entry)); }
+
+        /** Explorer-style selection: click selects only this image, Ctrl/Alt/Cmd-click adds or removes it, Shift-click selects the range from the last click. */
+        pickByClick(key, event) {
+            const list = this.visibleEntries();
+            const at = list.findIndex((e) => e._key === key);
+            if (at < 0) return;
+            const add = !!(event && (event.ctrlKey || event.metaKey || event.altKey));
+            const id = entryPickId(list[at]);
+            const from = list.findIndex((e) => e._key === this.state.anchorKey);
+            if (event && event.shiftKey && from >= 0) {
+                if (!add) this.state.picked = new Set();
+                for (let i = Math.min(from, at); i <= Math.max(from, at); i += 1) this.state.picked.add(entryPickId(list[i]));
+            } else {
+                if (add) { if (this.state.picked.has(id)) this.state.picked.delete(id); else this.state.picked.add(id); }
+                else this.state.picked = new Set([id]);
+                this.state.anchorKey = key;
+            }
+            this.refreshPickMarks();
+        }
+
+        refreshPickMarks() {
+            this.querySelectorAll('.nlp-card').forEach((card) => {
+                const entry = this.state.entries.find((e) => e._key === card.dataset.key);
+                if (card.classList) card.classList.toggle('is-picked', !!entry && this.entryPicked(entry));
+            });
+            this.updatePickUI();
+        }
+
+        updatePickUI() {
+            const n = this.state.picked.size;
+            const count = this.$('[data-role="pick-count"]');
+            if (count) count.textContent = n ? n + ' selected' : '';
+            const clear = this.$('[data-act="pick-clear"]');
+            if (clear) clear.disabled = n === 0;
+            const comparable = this.compareEntries().length;
+            const button = this.$('[data-role="compare-btn"]');
+            if (button) { button.textContent = 'Compare (' + comparable + '/' + MAX_COMPARE + ')'; button.disabled = comparable === 0 || comparable > MAX_COMPARE; }
+            this.renderLane();
+        }
+
+        pickVisible() {
+            this.visibleEntries().forEach((entry) => this.state.picked.add(entryPickId(entry)));
+            this.renderGallery();
+        }
+
+        pickClear() {
+            this.state.picked = new Set();
+            this.state.anchorKey = null;
+            this.renderGallery();
+        }
+
+        newPlan(panel, plan) {
+            this.state.orgPlans[panel] = Object.assign({ busy: false, error: '', result: null, done: null }, plan);
+            this.renderOrg(panel);
+            return this.state.orgPlans[panel];
+        }
+
+        laneLogs() {
+            return this.state.loadedLogs.map((rel) => this.state.logs.find((l) => l.rel_log === rel)).filter(Boolean);
+        }
+
+        laneSelect(kind, target) {
+            const logs = this.laneLogs().filter((l) => (kind === 'folder' ? entryLogFolderSpec(l) === target : l.rel_log === target)).map((l) => l.rel_log);
+            const wanted = new Set(logs);
+            this.state.entries.forEach((entry) => { if (wanted.has(entry.source_log)) this.state.picked.add(entryPickId(entry)); });
+            this.renderGallery();
+        }
+
+        /** Move the selected images (always a move: images and previews go with them) to a log, a folder or a new log. */
+        openTransfer(dest) {
+            const picked = this.state.entries.filter((entry) => this.entryPicked(entry));
+            if (!picked.length) { this.notify('Click an image to select it (Shift-click for a range, Ctrl-click to add), then choose where they go.'); return; }
+            const first = splitSpec(picked[0].source_log);
+            const plan = { mode: 'move', deleteEmpty: true, root: first.prefix ? first.prefix.slice(0, -2) : 'main', folder: first.rel.includes('/') ? first.rel.slice(0, first.rel.lastIndexOf('/')) : '', name: '', fixed: false, label: '' };
+            let entries = picked;
+            if (dest && dest.kind !== 'new') {
+                let log = null;
+                let spec = '';
+                if (dest.kind === 'log') { log = this.state.logs.find((l) => l.rel_log === dest.target); spec = entryLogFolderSpec(log); }
+                else {
+                    spec = dest.target;
+                    const inside = this.state.logs.filter((l) => entryLogFolderSpec(l) === spec);
+                    log = inside.find((l) => logFile(l.rel_log) === 'log.html') || (inside.length === 1 ? inside[0] : null);
+                }
+                const parts = splitSpec(spec);
+                plan.root = parts.prefix ? parts.prefix.slice(0, -2) : 'main';
+                plan.folder = parts.rel;
+                plan.name = log ? logFile(log.rel_log) : 'log.html';
+                plan.fixed = true;
+                plan.label = log ? this.logName(log.rel_log) : (baseName(parts.rel) || 'workspace folder') + '/log.html';
+                if (log) entries = picked.filter((entry) => entry.source_log !== log.rel_log);
+                if (!entries.length) { this.notify('Those images are already in that log.'); return; }
+            }
+            plan.entries = entries.map((e) => ({ log: e.source_log, entry_id: e.entry_id, entry_index: e.entry_index }));
+            this.newPlan('transfer', plan);
+            this.checkOrg('transfer');
+        }
+
+        openDelete(kind, target) {
+            if (!target) return;
+            const parts = splitSpec(target);
+            if (kind === 'folder' && !parts.rel) { this.notify('The workspace folder itself cannot be deleted.'); return; }
+            this.newPlan('delete', { kind: kind === 'folder' ? 'folder' : 'log', target, current: kind === 'folder' ? baseName(parts.rel) : this.logName(target), ack: false });
+            this.checkOrg('delete');
+        }
+
+        renderLane() {
+            const node = this.$('[data-role="lane"]');
+            if (!node) return;
+            const logs = this.laneLogs();
+            if (!logs.length) { node.hidden = true; node.innerHTML = ''; return; }
+            const n = this.state.picked.size;
+            const go = n > 0 ? '' : ' disabled';
+            const groups = new Map();
+            logs.forEach((log) => { const k = entryLogFolderSpec(log); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(log); });
+            const html = Array.from(groups.entries()).map(([spec, list]) => {
+                const first = list[0];
+                const name = first.rel_dir ? first.rel_dir.split('::').pop() : (first.root_label || 'outputs');
+                const canRename = !!splitSpec(spec).rel;
+                const chips = list.map((log) => `
+                    <span class="nlp-lane-log" title="${escapeHtml(log.rel_log)}">
+                        ${thumbHtml(log, this.state.cacheBuster, true)}
+                        <span class="nlp-lane-name">${escapeHtml(logFile(log.rel_log))} <span class="nlp-muted">${Number(log.entries_count) || 0}</span></span>
+                        <button type="button" class="nlp-mini" data-act="lane-select" data-kind="log" data-target="${escapeHtml(log.rel_log)}" title="Select every image of this log">Select all</button>
+                        <button type="button" class="nlp-mini nlp-primary" data-act="lane-move" data-kind="log" data-target="${escapeHtml(log.rel_log)}" title="Move the selected images into this log"${go}>Move here</button>
+                        <button type="button" class="nlp-mini" data-act="rename-open" data-kind="log" data-target="${escapeHtml(log.rel_log)}" title="Rename this log file">Rename</button>
+                    </span>`).join('');
+                return `
+                    <div class="nlp-lane-folder">
+                        <div class="nlp-lane-fhead">
+                            <span class="nlp-lane-name" title="${escapeHtml(spec || name)}">📁 ${escapeHtml(name)}</span>
+                            <button type="button" class="nlp-mini" data-act="lane-select" data-kind="folder" data-target="${escapeHtml(spec)}" title="Select every image of the logs in this folder">Select all</button>
+                            <button type="button" class="nlp-mini nlp-primary" data-act="lane-move" data-kind="folder" data-target="${escapeHtml(spec)}" title="Move the selected images into this folder's log"${go}>Move here</button>
+                            ${canRename ? `<button type="button" class="nlp-mini" data-act="rename-open" data-kind="folder" data-target="${escapeHtml(spec)}" title="Rename this folder">Rename</button>` : ''}
+                        </div>
+                        <div class="nlp-lane-logs">${chips}</div>
+                    </div>`;
+            }).join('');
+            node.hidden = false;
+            node.innerHTML = `<div class="nlp-lane-groups">${html}</div>
+                <div class="nlp-lane-tools"><button type="button" class="nlp-btn" data-act="lane-new" title="Move the selected images into a new log or a new folder"${go}>+ New log / folder…</button>
+                <span class="nlp-muted">${n ? n + ' selected. ' : ''}Moves are final: images and previews go with the entries.</span></div>`;
+        }
+
+        openRename(kind, target) {
+            if (!target && kind !== 'folder') return;
+            const parts = splitSpec(target);
+            const current = baseName(parts.rel);
+            if (!current) { this.notify('The workspace folder itself cannot be renamed here.'); return; }
+            this.newPlan('rename', { kind: kind === 'folder' ? 'folder' : 'log', target, current, name: current });
+        }
+
+        openEmpty() {
+            const empty = (l) => Number(l.entries_count) === 0;
+            const checked = this.state.logs.filter((l) => this.state.checked.has(l.rel_log) && empty(l));
+            const pool = checked.length ? checked : this.visibleLogs().filter(empty);
+            if (!pool.length) { this.notify('No empty logs found' + (this.state.checked.size ? ' among the checked logs.' : '.')); return; }
+            this.newPlan('empty', { logs: pool.map((l) => l.rel_log) });
+            this.checkOrg('empty');
+        }
+
+        closeOrg(panel) {
+            this.state.orgPlans[panel] = null;
+            this.renderOrg(panel);
+        }
+
+        orgRequest(panel) {
+            const p = this.planFor(panel);
+            if (panel === 'transfer') return ['/transfer', { mode: 'move', entries: p.entries, dest_folder: scopeSpec(p.root, String(p.folder || '').trim()), dest_log_name: p.name || 'log.html', delete_empty: true }];
+            if (panel === 'empty') return ['/delete-empty', { logs: p.logs }];
+            if (panel === 'delete') return p.kind === 'folder' ? ['/delete-folder', { folder: p.target, confirm: true }] : ['/delete-log', { log: p.target }];
+            return p.kind === 'folder' ? ['/rename-folder', { folder: p.target, new_name: p.name }] : ['/rename-log', { log: p.target, new_name: p.name }];
+        }
+
+        async checkOrg(panel) {
+            const p = this.planFor(panel);
+            if (!p) return;
+            p.busy = true; p.error = ''; p.result = null;
+            this.renderOrg(panel);
+            try {
+                const [path, body] = this.orgRequest(panel);
+                p.result = await postJson(path, Object.assign(body, { dry_run: true }));
+            } catch (error) {
+                p.error = error.message;
+            }
+            p.busy = false;
+            if (this.state.orgPlans[panel] === p) this.renderOrg(panel);
+        }
+
+        orgCanApply(panel, r) {
+            if (!r) return false;
+            if (panel === 'rename') return !!r.can_rename && !r.locked;
+            if (panel === 'empty') return !!r.can_apply;
+            if (panel === 'delete') return !!r.can_delete && !r.locked && (this.planFor('delete').kind === 'log' || !(Number(r.images) > 0) || !!this.planFor('delete').ack);
+            return !!r.can_apply && !r.locked;
+        }
+
+        async applyOrg(panel) {
+            const p = this.planFor(panel);
+            if (!p || p.busy || p.done || !this.orgCanApply(panel, p.result)) return;
+            p.busy = true; p.error = '';
+            this.renderOrg(panel);
+            try {
+                const [path, body] = this.orgRequest(panel);
+                const out = await postJson(path, Object.assign(body, { dry_run: false }));
+                p.done = out; p.busy = false;
+                this.renderOrg(panel);
+                if (panel === 'rename') await this.afterRename(p, out);
+                else if (panel === 'delete') await this.afterDelete(p);
+                else await this.afterOrganize(panel, out);
+            } catch (error) {
+                p.busy = false; p.error = error.message;
+                this.renderOrg(panel);
+            }
+        }
+
+        /** Clear the gallery and load just the logs a tool worked on, so the result is in front of the user. */
+        async focusLogs(rels) {
+            const wanted = rels.filter((rel) => this.state.logs.some((l) => l.rel_log === rel));
+            if (!wanted.length) return;
+            Object.assign(this.state, { entries: [], resolutions: [], loadedLogs: [], picked: new Set(), anchorKey: null, galleryError: '', resolution: 'all' });
+            await this.loadLogs(wanted);
+        }
+
+        async afterOrganize(panel, out) {
+            const touched = new Set();
+            const gone = new Set((out.source_logs_deleted || []).filter((d) => !d.failed).map((d) => d.rel_log));
+            if (gone.size) {
+                this.state.checked = new Set(Array.from(this.state.checked).filter((rel) => !gone.has(rel)));
+                this.state.loadedLogs = this.state.loadedLogs.filter((rel) => !gone.has(rel));
+                this.state.entries = this.state.entries.filter((e) => !gone.has(e.source_log));
+            }
+            (out.dests || []).concat(out.source_logs_updated || [], out.parts || []).forEach((item) => touched.add(item.rel_log));
+            if (panel === 'transfer') this.state.picked = new Set();
+            await this.refreshList();
+            const created = (out.dests || []).map((d) => d.rel_log).filter((rel) => !this.state.loadedLogs.includes(rel) && this.state.logs.some((l) => l.rel_log === rel));
+            if (created.length || this.state.loadedLogs.some((rel) => touched.has(rel))) await this.loadLogs(this.state.loadedLogs.concat(created), true);
+            else this.renderGallery();
+        }
+
+        async afterDelete(plan) {
+            const folder = plan.kind === 'folder';
+            const inside = (rel) => (folder ? remapSpec(rel, plan.target, '\u0000') !== rel : rel === plan.target);
+            this.state.checked = new Set(Array.from(this.state.checked).filter((rel) => !inside(rel)));
+            this.state.loadedLogs = this.state.loadedLogs.filter((rel) => !inside(rel));
+            this.state.entries = this.state.entries.filter((e) => !inside(e.source_log));
+            this.state.picked = new Set();
+            await this.refreshList();
+            this.renderGallery();
+        }
+
+        async afterRename(plan, out) {
+            const folder = plan.kind === 'folder';
+            const from = folder ? out.old_rel_dir : out.old_rel_log;
+            const to = folder ? out.new_rel_dir : out.new_rel_log;
+            const map = (spec) => (folder ? remapSpec(spec, from, to) : (spec === from ? to : spec));
+            this.state.checked = new Set(Array.from(this.state.checked).map(map));
+            const loaded = this.state.loadedLogs.map(map);
+            const touched = loaded.some((rel, i) => rel !== this.state.loadedLogs[i]);
+            this.state.loadedLogs = loaded;
+            if (folder) {
+                this.state.hidden = new Set(Array.from(this.state.hidden).map(map));
+                saveHidden(this.state.hidden);
+            }
+            this.state.picked = new Set();
+            await this.refreshList();
+            if (touched) await this.loadLogs(loaded, true); else this.renderGallery();
+        }
+
+        orgFields(panel, p) {
+            const f = (field, label, value, placeholder, list) => `<label>${label}<input type="text" data-org-panel="${panel}" data-field="${field}" value="${escapeHtml(value)}"${placeholder ? ` placeholder="${escapeHtml(placeholder)}"` : ''}${list ? ` list="nlp-dl-${panel}"` : ''} autocomplete="off"></label>`;
+            const chk = (field, label, value) => `<label class="nlp-check"><input type="checkbox" data-org-panel="${panel}" data-field="${field}"${value ? ' checked' : ''}> ${label}</label>`;
+            if (panel === 'transfer') {
+                if (p.fixed) return '';
+                const dl = `<datalist id="nlp-dl-${panel}">${this.folderChoices(p.root).map((d) => `<option value="${escapeHtml(d)}"></option>`).join('')}</datalist>`;
+                return f('folder', 'Folder (a new name creates it)', p.folder, 'folder name or path', true) + dl + f('name', 'Log name (a new name creates it)', p.name, 'e.g. keepers');
+            }
+            if (panel === 'delete') {
+                const r = p.result;
+                return p.kind === 'folder' && r && Number(r.images) > 0 ? chk('ack', `I understand ${r.images} image${r.images === 1 ? '' : 's'} will be deleted for good`, p.ack) : '';
+            }
+            if (panel === 'empty') return '';
+            return f('name', 'New name', p.name);
+        }
+
+        orgSummary(panel, p, r) {
+            const lines = [];
+            if (panel === 'empty') {
+                const n = (r.source_logs_deleted || []).length;
+                const rows = (r.results || []).map((x) => `<li>${escapeHtml(this.logName(x.rel_log))}: ${x.locked && x.empty ? '<span class="nlp-warn">in use, skipped</span>' : (x.empty ? 'empty' : 'has ' + x.entries_count + ' images, kept')}</li>`).join('');
+                return `<p>${n} empty log${n === 1 ? '' : 's'} will be deleted.</p><ul class="nlp-clean-list">${rows}</ul>`;
+            }
+            if (panel === 'delete') {
+                if (p.kind === 'log') lines.push(`Delete the log <code>${escapeHtml(p.current)}</code> (${Number(r.entries_count) || 0} entries). The images stay.`);
+                else lines.push(`Delete the folder <code>${escapeHtml(p.current)}</code> with everything in it: ${r.images} image${r.images === 1 ? '' : 's'}, ${r.logs} log${r.logs === 1 ? '' : 's'}, ${r.files} file${r.files === 1 ? '' : 's'} in all.`
+                    + (Number(r.images) > 0 ? ' <span class="nlp-warn">This cannot be undone.</span>' : ''));
+            } else if (panel === 'rename') {
+                lines.push(r.no_change ? '<span class="nlp-muted">Same name; nothing to change.</span>'
+                    : `Rename to <code>${escapeHtml(baseName(splitSpec(p.kind === 'folder' ? r.new_rel_dir : r.new_rel_log).rel))}</code> in the same place.`);
+                if (p.kind === 'folder' && !r.no_change) lines.push(`${Number(r.affected_logs) || 0} log${r.affected_logs === 1 ? '' : 's'} in this folder travel with it.`);
+            } else {
+                lines.push(`${r.entries_count} image${r.entries_count === 1 ? '' : 's'} (with previews) move into <code>${escapeHtml(this.logName(r.dest_rel_log))}</code>${r.dest_created ? ' (new log)' : ''}.`);
+                if (r.duplicates_skipped) lines.push(`${r.duplicates_skipped} duplicate${r.duplicates_skipped === 1 ? '' : 's'} skipped.`);
+                if (r.missing_images) lines.push(`<span class="nlp-warn">${r.missing_images} image${r.missing_images === 1 ? ' is' : 's are'} missing on disk; the entries still move.</span>`);
+                if ((r.source_logs_deleted || []).length) lines.push(`${r.source_logs_deleted.length} log${r.source_logs_deleted.length === 1 ? '' : 's'} left with no images will be removed.`);
+            }
+            if (r.locked) lines.push(`<span class="nlp-warn">In use: ${escapeHtml((r.lock && r.lock.detail) || (r.locked_sources && r.locked_sources[0] && r.locked_sources[0].lock.detail) || 'a folder involved is busy')}</span>`);
+            return lines.map((l) => `<p>${l}</p>`).join('');
+        }
+
+        renderOrg(panel) {
+            const node = this.$(`[data-role="org-${panel}"]`);
+            if (!node) return;
+            const p = this.planFor(panel);
+            node.hidden = !p;
+            if (!p) { node.innerHTML = ''; return; }
+            const moved = panel === 'transfer' ? p.entries.length + ' image' + (p.entries.length === 1 ? '' : 's') : '';
+            const title = { transfer: p.fixed ? 'Move ' + moved + ' to ' + p.label : 'Move ' + moved + ' to a new or other log', rename: p.kind === 'folder' ? 'Rename folder' : 'Rename log file', empty: 'Delete empty logs', delete: p.kind === 'folder' ? 'Delete folder' : 'Delete log' }[panel];
+            if (p.done) {
+                const r = p.done;
+                const text = panel === 'empty' ? `Deleted ${(r.totals || {}).deleted || 0} empty log(s).` : panel === 'rename' ? 'Renamed.' : panel === 'delete' ? 'Deleted.' : `${r.entries_count} image${r.entries_count === 1 ? '' : 's'} moved.`;
+                node.innerHTML = `<strong>${escapeHtml(title)}: done</strong><p>${text}</p><div class="nlp-af-actions"><button type="button" class="nlp-btn" data-act="org-close" data-panel="${panel}">Close</button></div>`;
+                return;
+            }
+            const note = '';
+            const body = p.busy && !p.result ? '<p class="nlp-muted">Checking…</p>' : (p.result ? this.orgSummary(panel, p, p.result) : '');
+            const verb = { transfer: 'Move', rename: 'Rename', empty: 'Delete', delete: 'Delete' }[panel];
+            node.innerHTML = `
+                <strong>${escapeHtml(title)}${panel === 'rename' ? ': <span class="nlp-muted">' + escapeHtml(p.current) + '</span>' : ''}</strong>
+                ${this.orgFields(panel, p)}
+                ${note}
+                ${body}
+                ${p.error ? `<p class="nlp-error">${escapeHtml(p.error)}</p>` : ''}
+                <div class="nlp-af-actions">
+                    <button type="button" class="nlp-btn" data-act="org-check" data-panel="${panel}"${p.busy ? ' disabled' : ''}>Check</button>
+                    <button type="button" class="nlp-btn nlp-primary" data-act="org-confirm" data-panel="${panel}"${this.orgCanApply(panel, p.result) && !p.busy ? '' : ' disabled'}>${verb}</button>
+                    <button type="button" class="nlp-btn" data-act="org-close" data-panel="${panel}">Cancel</button>
+                </div>`;
+        }
+
+        orgChange(target) {
+            const panel = target.dataset.orgPanel;
+            const p = this.planFor(panel);
+            if (!p) return;
+            p[target.dataset.field] = target.type === 'checkbox' ? target.checked : target.value;
+            if (target.dataset.field === 'root' && p.folder === undefined) p.folder = '';
+            this.checkOrg(panel);
         }
 
         // ---- backfill -------------------------------------------------
@@ -1354,11 +1769,11 @@
             this.renderGallery();
             try {
                 const payload = await postJson('/entries', { logs: rels, preserve_order: true, probe_headers: true });
+                this.state.anchorKey = null;
                 this.state.entries = (payload.entries || []).map((entry, index) => Object.assign(entry, { _key: String(index) }));
                 this.state.resolutions = payload.resolutions || [];
                 this.state.loadedLogs = (payload.logs || []).map((l) => l.rel_log);
-                if (!keepCompare) this.state.compare = [];
-                else this.state.compare = this.state.compare.filter((key) => this.state.entries.some((e) => e._key === key));
+                if (!keepCompare) { this.state.checked = new Set(); this.renderList(); }  // loaded: the gallery now holds them, the list ticks are spent
                 if (!this.state.resolutions.some((r) => r.key === this.state.resolution)) this.state.resolution = 'all';
             } catch (error) {
                 this.state.galleryError = 'Could not load logs: ' + error.message;
@@ -1484,7 +1899,6 @@
         cardHtml(entry, ctx) {
             const s = this.state;
             const dims = dimsText(entry);
-            const compareIndex = s.compare.indexOf(entry._key);
             const src = previewSrc(entry, s.cacheBuster);
             let mediaStyle = '';
             let cardStyle = '';
@@ -1507,21 +1921,32 @@
                 ? `<img loading="lazy" src="${escapeHtml(src)}" alt="${escapeHtml(entry.filename)}" draggable="false">`
                 : '<div class="nlp-missing">Image missing</div>';
             const actions = src
-                ? `<button type="button" class="nlp-mini" data-act="compare">${compareIndex >= 0 ? 'Uncompare' : 'Compare'}</button>
-                   <a class="nlp-mini" href="${escapeHtml(entry.full_url)}" target="_blank" rel="noopener">Open Full</a>
+                ? `<a class="nlp-mini" href="${escapeHtml(entry.full_url)}" target="_blank" rel="noopener">Open Full</a>
                    <button type="button" class="nlp-mini" data-act="stage" data-path="${escapeHtml(entry.image_rel)}">Stage</button>`
                 : '';
             return `
-                <div class="nlp-card${compareIndex >= 0 ? ' is-compared' : ''}" data-key="${escapeHtml(entry._key)}" style="${cardStyle}">
+                <div class="nlp-card${this.entryPicked(entry) ? ' is-picked' : ''}" data-key="${escapeHtml(entry._key)}" style="${cardStyle}">
                     <div class="nlp-media" style="${mediaStyle}">
                         ${media}
                         ${dims ? `<span class="nlp-dims">${escapeHtml(dims)}</span>` : ''}
                         ${src ? `<span class="nlp-ptag${entry.has_preview ? ' is-preview' : ''}">${entry.has_preview ? 'PREVIEW' : 'FULL'}</span>` : ''}
-                        ${compareIndex >= 0 ? `<span class="nlp-cbadge">C${compareIndex + 1}</span>` : ''}
                     </div>
                     ${caps.length ? `<div class="nlp-caps">${caps.join('')}</div>` : ''}
                     <div class="nlp-actions">${actions}</div>
                 </div>`;
+        }
+
+        /** Groups for the gallery; with several logs loaded in log order, each log's images sit under a divider naming it. */
+        galleryGroups(entries) {
+            const s = this.state;
+            if (!(s.group === 'none' && s.sort === 'log' && s.loadedLogs.length > 1)) return groupEntries(entries, s.group, s.kw.keys);
+            const runs = [];
+            entries.forEach((entry) => {
+                const run = runs[runs.length - 1];
+                if (run && run.key === entry.source_log) run.entries.push(entry);
+                else runs.push({ key: entry.source_log, label: this.logName(entry.source_log), entries: [entry] });
+            });
+            return runs;
         }
 
         renderGallery() {
@@ -1537,7 +1962,7 @@
             else if (!s.entries.length) html = '<p class="nlp-muted">Check one or more logs, then press Load Checked Logs.</p>';
             else if (!entries.length) html = `<p class="nlp-muted">${s.hideMissing && !this.basePool().length ? 'Every image in these logs is missing.' : (this.poolEntries().length ? 'No images match the size filter.' : 'No images match the keywords.')}</p>`;
             else {
-                html = groupEntries(entries, s.group, s.kw.keys).map((group) => `
+                html = this.galleryGroups(entries).map((group) => `
                     ${group.label ? `<h4 class="nlp-group-title">${escapeHtml(group.label)} <span class="nlp-muted">${group.entries.length}</span></h4>` : ''}
                     <div class="nlp-cards">${group.entries.map((entry) => this.cardHtml(entry, { scale })).join('')}</div>`).join('');
             }
@@ -1549,30 +1974,21 @@
             const filtered = base - pool;
             count.textContent = s.entries.length ? entries.length + ' / ' + pool + ' images · ' + s.loadedLogs.length + ' logs' + (hidden > 0 ? ' · ' + hidden + ' missing hidden' : '') + (filtered > 0 ? ' · ' + filtered + ' filtered' : '') : '';
             this.renderKeywordPanel();
-            const button = this.$('[data-role="compare-btn"]');
-            button.textContent = 'Compare (' + s.compare.length + '/' + MAX_COMPARE + ')';
-            button.disabled = s.compare.length === 0;
+            this.updatePickUI();
         }
 
         // ---- compare / stage -----------------------------------------
 
-        toggleCompare(key) {
-            const s = this.state;
-            const entry = s.entries.find((e) => e._key === key);
-            if (!entry || !entry.preview_url) return;
-            const at = s.compare.indexOf(key);
-            if (at >= 0) s.compare.splice(at, 1);
-            else if (s.compare.length >= MAX_COMPARE) { this.notify('Compare holds up to 4 images'); return; }
-            else s.compare.push(key);
-            this.renderGallery();
+        /** The selected images that can be shown (their preview exists), in the order the gallery shows them. */
+        compareEntries() {
+            return this.visibleEntries().filter((entry) => this.entryPicked(entry) && entry.preview_url);
         }
 
         openCompare() {
-            const items = this.state.compare
-                .map((key) => this.state.entries.find((e) => e._key === key))
-                .filter(Boolean)
-                .map((entry) => compareItemFor(entry, this.state.cacheBuster));
-            if (!items.length) return;
+            const entries = this.compareEntries();
+            if (!entries.length) return;
+            if (entries.length > MAX_COMPARE) { this.notify('Compare holds up to 4 images; select fewer.'); return; }
+            const items = entries.map((entry) => compareItemFor(entry, this.state.cacheBuster));
             window.dispatchEvent(new CustomEvent('nex-compare:open', { detail: { items } }));
         }
 
