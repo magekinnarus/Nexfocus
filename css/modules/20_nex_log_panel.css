@@ -7,7 +7,18 @@
   background: linear-gradient(180deg, rgba(17, 23, 38, 0.94), rgba(8, 12, 24, 0.98));
 }
 
-nex-log-panel { display: block; color: #dbe4f5; font-size: 13px; }
+nex-log-panel { display: block; color: #dbe4f5; font-size: 13px; color-scheme: dark; }
+
+/* dark scrollbars (the native white ones clash with the panel) */
+nex-log-panel, .nlp-list, .nlp-gallery-scroll {
+  color-scheme: dark; scrollbar-width: thin; scrollbar-color: rgba(120, 132, 160, 0.45) rgba(8, 12, 24, 0.85);
+}
+nex-log-panel ::-webkit-scrollbar, .nlp-list::-webkit-scrollbar, .nlp-gallery-scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+nex-log-panel ::-webkit-scrollbar-track, .nlp-list::-webkit-scrollbar-track, .nlp-gallery-scroll::-webkit-scrollbar-track { background: rgba(8, 12, 24, 0.85); }
+nex-log-panel ::-webkit-scrollbar-thumb, .nlp-list::-webkit-scrollbar-thumb, .nlp-gallery-scroll::-webkit-scrollbar-thumb {
+  background: rgba(120, 132, 160, 0.45); border-radius: 6px; border: 2px solid rgba(8, 12, 24, 0.85);
+}
+nex-log-panel ::-webkit-scrollbar-thumb:hover, .nlp-list::-webkit-scrollbar-thumb:hover, .nlp-gallery-scroll::-webkit-scrollbar-thumb:hover { background: rgba(236, 175, 92, 0.55); }
 
 .nlp-shell { display: grid; grid-template-columns: minmax(200px, 320px) minmax(0, 1fr); gap: 16px; align-items: start; }
 .nlp-side, .nlp-main { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
@@ -29,22 +40,33 @@ nex-log-panel { display: block; color: #dbe4f5; font-size: 13px; }
   padding: 2px 9px; border-radius: 999px; font-size: 11px; white-space: nowrap;
   border: 1px solid rgba(120, 132, 160, 0.35); color: rgba(190, 200, 225, 0.85);
 }
+.nlp-badge:empty { display: none; }
 .nlp-badge.is-ok { color: #7fe3a1; border-color: rgba(127, 227, 161, 0.5); }
 .nlp-badge.is-warn { color: #ecaf5c; border-color: rgba(236, 175, 92, 0.55); }
 .nlp-badge.is-lock { color: #ff9f7a; border-color: rgba(255, 159, 122, 0.55); font-weight: 700; }
 
-.nlp-btn, .nlp-mini {
-  background: rgba(120, 132, 160, 0.12); color: rgba(220, 228, 245, 0.92); border: 1px solid rgba(120, 132, 160, 0.35);
-  border-radius: 8px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center;
+/* Gradio 5 resets button[type="button"] and .prose a; the element-qualified selectors and !important keep our look. */
+nex-log-panel button.nlp-btn, nex-log-panel button.nlp-mini, nex-log-panel a.nlp-mini {
+  background: rgba(120, 132, 160, 0.12) !important; color: rgba(220, 228, 245, 0.92) !important;
+  border: 1px solid rgba(120, 132, 160, 0.35) !important; border-radius: 8px !important; box-shadow: none !important;
+  cursor: pointer !important; text-decoration: none !important; line-height: 1.3 !important; font-weight: 500 !important;
+  display: inline-flex; align-items: center; justify-content: center;
 }
-.nlp-btn { padding: 6px 12px; font-size: 12px; }
-.nlp-mini { padding: 2px 9px; font-size: 11px; background: rgba(236, 175, 92, 0.1); color: #ecaf5c; border-color: rgba(236, 175, 92, 0.35); }
-.nlp-btn:hover, .nlp-mini:hover { border-color: #ecaf5c; }
-.nlp-btn:disabled, .nlp-mini:disabled { opacity: 0.45; cursor: default; }
-.nlp-primary { background: #ecaf5c; color: #1a1408; border: 0; font-weight: 600; }
-.nlp-primary:hover { background: #f5c37d; }
-.nlp-primary:disabled { background: rgba(236, 175, 92, 0.4); }
-.nlp-wide { width: 100%; padding: 8px 12px; }
+nex-log-panel button.nlp-btn { padding: 6px 12px !important; font-size: 12px !important; }
+nex-log-panel button.nlp-mini, nex-log-panel a.nlp-mini {
+  padding: 2px 9px !important; font-size: 11px !important;
+  background: rgba(236, 175, 92, 0.1) !important; color: #ecaf5c !important; border-color: rgba(236, 175, 92, 0.35) !important;
+}
+nex-log-panel a.nlp-mini:visited, nex-log-panel a.nlp-mini:link { color: #ecaf5c !important; text-decoration: none !important; }
+nex-log-panel button.nlp-btn:hover, nex-log-panel button.nlp-mini:hover, nex-log-panel a.nlp-mini:hover { border-color: #ecaf5c !important; }
+nex-log-panel a.nlp-mini:hover { color: #f5c37d !important; text-decoration: none !important; }
+nex-log-panel button.nlp-btn:disabled, nex-log-panel button.nlp-mini:disabled { opacity: 0.45; cursor: default !important; }
+nex-log-panel button.nlp-primary {
+  background: #ecaf5c !important; color: #1a1408 !important; border: 0 !important; font-weight: 600 !important;
+}
+nex-log-panel button.nlp-primary:hover { background: #f5c37d !important; }
+nex-log-panel button.nlp-primary:disabled { background: rgba(236, 175, 92, 0.4) !important; }
+nex-log-panel button.nlp-wide { width: 100%; padding: 8px 12px !important; }
 
 .nlp-muted { color: rgba(190, 200, 225, 0.62); font-size: 12px; }
 .nlp-error { margin: 0; color: #ff9f7a; font-size: 12px; }
@@ -74,12 +96,12 @@ nex-log-panel input[type="text"]::placeholder { color: rgba(190, 200, 225, 0.5) 
 nex-log-panel input[type="text"]:focus,
 nex-log-panel select:focus { border-color: #ecaf5c !important; outline: none; }
 nex-log-panel input[type="checkbox"] { accent-color: #ecaf5c; }
-nex-log-panel input[type="range"] { accent-color: #ecaf5c; vertical-align: middle; width: 140px; }
+nex-log-panel input[type="range"] { accent-color: #ecaf5c; vertical-align: middle; width: 110px; }
 
-.nlp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.nlp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .nlp-toolbar label { display: inline-flex; align-items: center; gap: 6px; color: rgba(190, 200, 225, 0.85); }
 .nlp-check { cursor: pointer; }
-.nlp-captions { display: inline-flex; flex-wrap: wrap; gap: 10px; }
+.nlp-captions { display: inline-flex; flex-wrap: wrap; gap: 4px 10px; }
 .nlp-spacer { flex: 1 1 auto; }
 
 .nlp-gallery-scroll { max-height: 78vh; overflow: auto; padding-right: 4px; }
@@ -121,7 +143,66 @@ nex-log-panel input[type="range"] { accent-color: #ecaf5c; vertical-align: middl
 .nlp-cap-prompt { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: rgba(190, 200, 225, 0.8); }
 .nlp-actions { display: flex; flex-wrap: wrap; gap: 5px; }
 
+/* collapsible log list */
+.nlp-shell.is-sidebar-hidden { grid-template-columns: minmax(0, 1fr); }
+.nlp-shell.is-sidebar-hidden .nlp-side { display: none; }
+.nlp-anchor[hidden] { display: none; }
+
+/* full-screen workspace: below the staging palette (10000) and the compare viewer (10020) */
+body.nlp-fullscreen-open { overflow: hidden; }
+.nlp-fullscreen-host {
+  position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 9990; padding: 14px; box-sizing: border-box;
+  background: linear-gradient(180deg, rgba(17, 23, 38, 0.98), rgba(8, 12, 24, 0.99)); display: flex; flex-direction: column;
+}
+.nlp-fullscreen-host nex-log-panel { flex: 1 1 auto; height: 100%; min-height: 0; }
+.nlp-fullscreen-host .nlp-shell { height: 100%; min-height: 0; align-items: stretch; }
+.nlp-fullscreen-host .nlp-side, .nlp-fullscreen-host .nlp-main { min-height: 0; }
+.nlp-fullscreen-host .nlp-list, .nlp-fullscreen-host .nlp-gallery-scroll { max-height: none; flex: 1 1 auto; min-height: 0; }
+
 @media (max-width: 900px) {
   .nlp-shell { grid-template-columns: minmax(0, 1fr); }
   .nlp-list { max-height: 40vh; }
 }
+
+/* workspace folders: root headers, add-folder dialog, folder browser */
+.nlp-rootgroup { display: flex; flex-direction: column; gap: 6px; }
+.nlp-root { display: flex; align-items: center; gap: 4px; position: sticky; top: 0; z-index: 1; background: rgba(8, 12, 24, 0.96); border-radius: 8px; }
+nex-log-panel button.nlp-root-head {
+  flex: 1 1 auto; min-width: 0; display: flex !important; align-items: center; gap: 6px; text-align: left !important;
+  background: rgba(120, 132, 160, 0.1) !important; color: #e6edfb !important; border: 1px solid rgba(120, 132, 160, 0.3) !important;
+  border-radius: 8px !important; padding: 5px 10px !important; font-size: 12px !important; font-weight: 600 !important;
+  box-shadow: none !important; cursor: pointer !important; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+nex-log-panel button.nlp-root-head:hover { border-color: #ecaf5c !important; }
+nex-log-panel button.nlp-root-x {
+  flex: 0 0 auto; width: 26px; height: 26px; padding: 0 !important; line-height: 1 !important; font-size: 16px !important;
+  background: transparent !important; color: rgba(190, 200, 225, 0.75) !important; border: 1px solid rgba(120, 132, 160, 0.3) !important;
+  border-radius: 8px !important; box-shadow: none !important; cursor: pointer !important;
+}
+nex-log-panel button.nlp-root-x:hover { color: #ff9f7a !important; border-color: #ff9f7a !important; }
+.nlp-root.is-offline .nlp-root-head { opacity: 0.7; }
+.nlp-caret { color: #ecaf5c; }
+.nlp-root-note { margin: 0 0 0 6px; }
+
+.nlp-addfolder, .nlp-clean {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px;
+  border: 1px solid rgba(236, 175, 92, 0.35); background: rgba(10, 15, 28, 0.75);
+}
+.nlp-addfolder[hidden], .nlp-clean[hidden] { display: none; }
+.nlp-addfolder input[type="text"] { flex: none; width: 100%; box-sizing: border-box; }
+.nlp-af-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.nlp-browse { display: flex; flex-direction: column; gap: 6px; }
+.nlp-browse-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.nlp-browse-list { display: flex; flex-direction: column; gap: 3px; max-height: min(50vh, 420px); overflow-y: auto; }
+.nlp-browse-list > * { flex: 0 0 auto; }  /* overflow:hidden on the items would otherwise let flex squash them to nothing */
+nex-log-panel button.nlp-browse-dir {
+  text-align: left !important; background: transparent !important; color: #dbe4f5 !important; border: 0 !important; box-shadow: none !important;
+  padding: 3px 6px !important; font-size: 12px !important; border-radius: 6px !important; cursor: pointer !important;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block !important;
+}
+nex-log-panel button.nlp-browse-dir:hover { background: rgba(236, 175, 92, 0.14) !important; color: #ecaf5c !important; }
+
+/* clean missing: dry-run confirmation */
+.nlp-clean-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.nlp-warn { color: #ecaf5c; }
+.nlp-clean code { background: rgba(120, 132, 160, 0.18); padding: 0 5px; border-radius: 4px; color: #e6edfb; }

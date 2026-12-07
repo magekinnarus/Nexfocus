@@ -294,3 +294,11 @@
     border-top: none;
   }
 }
+
+/* Gradio 5 resets button[type="button"]; keep the viewer's own header controls */
+#nex-compare-overlay button.nco-load-full {
+  background: rgba(10, 14, 24, 0.82) !important; border: 1px solid rgba(236, 175, 92, 0.7) !important;
+  color: #ecaf5c !important; padding: 0 10px !important; border-radius: 999px !important;
+}
+#nex-compare-overlay button.nco-load-full:hover { background: rgba(236, 175, 92, 0.2) !important; }
+#nex-compare-overlay button.nco-header-btn { padding: 0 10px !important; }
