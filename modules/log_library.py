@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import urllib.parse
@@ -819,6 +820,7 @@ def read_log_entries(outputs_root, rel_log: str, *, preserve_order: bool = True,
                 "workflow": meta.get("Workflow", ""),
                 "prompt": meta.get("Prompt", ""),
                 "negative_prompt": meta.get("Negative Prompt", ""),
+                "metadata": [[k, v] for k, v in meta.items()],
                 "width": width,
                 "height": height,
                 "image_exists": image_exists,
@@ -834,6 +836,26 @@ def read_log_entries(outputs_root, rel_log: str, *, preserve_order: bool = True,
         "lock": resolver(log_path.parent),
         "entries": out_entries,
     }
+
+
+def stat_log_file(outputs_root, rel_log: str) -> dict:
+    """Cheap change probe for one loaded log: a single ``os.stat`` (never walks a directory, never reads the file).
+
+    Raises ValueError for paths outside the root, previews/staging paths or non-HTML files.
+    """
+    root_real = os.path.realpath(str(outputs_root))
+    log_path = resolve_under_outputs_root(root_real, rel_log)
+    if _has_excluded_component(root_real, log_path):
+        raise PermissionError("Previews and staging folders are not served here.")
+    if log_path.suffix.lower() not in (".html", ".htm"):
+        raise ValueError("Unsupported file type.")
+    try:
+        st = os.stat(str(log_path))
+    except OSError:
+        return {"exists": False, "mtime_ns": None, "size": None}
+    if not stat.S_ISREG(st.st_mode):
+        return {"exists": False, "mtime_ns": None, "size": None}
+    return {"exists": True, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
 
 
 # ---------------------------------------------------------------------------

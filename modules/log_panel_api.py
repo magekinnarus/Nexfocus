@@ -30,6 +30,7 @@ from modules.log_library import (
     _CONTROL_CHARS_RE,
     _has_excluded_component,
     _is_inside_or_equal,
+    _make_lock_resolver,
     clean_missing_entries,
     delete_empty_log,
     delete_log_folder,
@@ -40,6 +41,7 @@ from modules.log_library import (
     rename_log_file,
     rename_log_folder,
     resolve_under_outputs_root,
+    stat_log_file,
     sync_unlogged_images,
     transfer_log_entries,
 )
@@ -639,6 +641,7 @@ def create_log_panel_router(
             try:
                 if _has_excluded_component(root, resolve_under_outputs_root(root, rel_log)):
                     raise HTTPException(status_code=403, detail="Previews and staging folders are not served here.")
+                stat_before = stat_log_file(root, rel_log)  # taken before the read: a write in between shows up as a change on the next poll
                 loaded = read_log_entries(root, rel_log, preserve_order=preserve_order,
                                           probe_headers=probe_headers, lock_resolver=_lock_for(root_id))
             except ValueError as exc:
@@ -679,6 +682,7 @@ def create_log_panel_router(
                 "label": loaded["label"],
                 "chronological": loaded["chronological"],
                 "lock": loaded["lock"],
+                "stat": stat_before,
                 "entries_count": len(loaded["entries"]),
                 "images_missing": missing,
                 "raw_log_url": raw_log_url,
@@ -694,6 +698,30 @@ def create_log_panel_router(
             bucket["count"] += 1
         resolutions = sorted(buckets.values(), key=lambda b: (b["key"] == "unknown", -b["count"], b["key"]))
         return {"logs": summaries, "entries": entries, "total": len(entries), "resolutions": resolutions}
+
+    @router.post("/stat")
+    def stat_logs(payload: dict | None = Body(default=None)) -> dict[str, Any]:
+        """Drive-safe change probe for loaded logs: one ``os.stat`` per log, no directory walk, no file read."""
+        payload = payload or {}
+        specs = _string_list(payload.get("logs"), "logs")
+        out: dict[str, dict] = {}
+        resolvers: dict[str, Any] = {}
+        for spec in specs:
+            root_id, rel_log = _split(spec)
+            root = _root_path(root_id)
+            try:
+                info = stat_log_file(root, rel_log)
+                log_path = resolve_under_outputs_root(root, rel_log)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if root_id not in resolvers:
+                resolvers[root_id] = _make_lock_resolver(root, _lock_for(root_id))
+            info["lock"] = resolvers[root_id](log_path.parent)
+            canonical_rel = os.path.relpath(str(log_path), os.path.realpath(root)).replace(os.sep, "/")
+            out[_scope(root_id, canonical_rel)] = info
+        return {"logs": out}
 
     @router.get("/image")
     def get_image(path: str = Query(...), preview: bool = Query(default=True), root: str | None = Query(default=None)):

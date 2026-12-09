@@ -218,13 +218,15 @@ nex-log-panel button.nlp-browse-dir:hover { background: rgba(236, 175, 92, 0.14)
   display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px;
   border: 1px solid rgba(236, 175, 92, 0.35); background: rgba(10, 15, 28, 0.75);
 }
-nex-log-panel textarea[data-role="kw-spec"] {
+nex-log-panel textarea[data-role="kw-spec"], nex-log-panel input[data-role="kw-exclude"] {
   width: 100%; box-sizing: border-box; min-height: 44px; resize: vertical; padding: 6px 10px; border-radius: 8px;
   border: 1px solid rgba(120, 132, 160, 0.35) !important; background: rgba(8, 12, 24, 0.95) !important;
   color: #e6edfb !important; -webkit-text-fill-color: #e6edfb; caret-color: #ecaf5c; box-shadow: none !important; font: inherit;
 }
-nex-log-panel textarea[data-role="kw-spec"]::placeholder { color: rgba(190, 200, 225, 0.5) !important; -webkit-text-fill-color: rgba(190, 200, 225, 0.5); }
-nex-log-panel textarea[data-role="kw-spec"]:focus { border-color: #ecaf5c !important; outline: none; }
+nex-log-panel input[data-role="kw-exclude"] { min-height: 0; }
+.nlp-kw-label { font-size: 11px; color: rgba(190, 200, 225, 0.8); margin-bottom: -4px; }
+nex-log-panel input[data-role="kw-exclude"]::placeholder, nex-log-panel textarea[data-role="kw-spec"]::placeholder { color: rgba(190, 200, 225, 0.5) !important; -webkit-text-fill-color: rgba(190, 200, 225, 0.5); }
+nex-log-panel input[data-role="kw-exclude"]:focus, nex-log-panel textarea[data-role="kw-spec"]:focus { border-color: #ecaf5c !important; outline: none; }
 .nlp-kw-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .nlp-kw-controls[hidden], .nlp-kw-controls select[hidden] { display: none; }
 .nlp-kw-pills { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -290,3 +292,23 @@ nex-log-panel button.nlp-btn[hidden] { display: none !important; }
 /* log thumbnails: the first previewed image stands for the log */
 .nlp-thumb { width: 56px; height: 56px; flex: 0 0 auto; object-fit: cover; border-radius: 6px; background: #05080f; border: 1px solid rgba(120, 132, 160, 0.3); }
 .nlp-thumb.is-small { width: 26px; height: 26px; border-radius: 4px; }
+
+/* inspector (W05): full prompt and every metadata row of one image, docked above the gallery in normal and full-screen views */
+.nlp-inspector {
+  flex: 0 0 auto; max-height: 38vh; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px;
+  border: 1px solid rgba(236, 175, 92, 0.45); background: rgba(10, 15, 28, 0.85);
+}
+.nlp-inspector[hidden] { display: none; }
+.nlp-insp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; }
+.nlp-insp-name { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e6edfb; }
+.nlp-insp-label { font-size: 11px; font-weight: 700; color: #ecaf5c; margin-bottom: 2px; }
+.nlp-insp-text {
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; user-select: text; -webkit-user-select: text; cursor: text;
+  font-size: 12px; line-height: 1.45; color: #e6edfb; padding: 6px 8px; border-radius: 8px; background: rgba(8, 12, 24, 0.95); border: 1px solid rgba(120, 132, 160, 0.3);
+}
+.nlp-insp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 4px 12px; margin: 0; }
+.nlp-insp-row { min-width: 0; font-size: 11px; display: flex; flex-direction: column; }
+.nlp-insp-row dt { color: rgba(190, 200, 225, 0.75); }
+.nlp-insp-row dd { margin: 0; color: #e6edfb; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
+.nlp-main > .nlp-inspector { flex: 0 0 auto; }
+.nlp-card.is-inspected { border-color: #ecaf5c; box-shadow: 0 0 0 2px rgba(236, 175, 92, 0.3); }

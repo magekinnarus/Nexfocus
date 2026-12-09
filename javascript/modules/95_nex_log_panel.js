@@ -102,40 +102,157 @@
         return { indices, labels, matchedCount, anyMatched: matchedCount > 0, allMatched: indices.length > 0 && matchedCount === indices.length };
     }
 
-    /** `Only matched` and the clicked pill, both display-only. `activePill`: {keyIndex, bucketIndex}; keyIndex -1 + bucketIndex -1 = unmatched. */
+    /** Terms of the Exclude (NOT) box: split on `,` `|` and newlines, normalised like prompt text, de-duplicated. -> [{label, term}] */
+    function parseExcludeTerms(text) {
+        const out = [];
+        const seen = new Set();
+        String(text == null ? '' : text).split(/[,|\r\n]+/).forEach((chunk) => {
+            const label = chunk.trim();
+            const term = normalizePromptForKeywords(label);
+            if (term && !seen.has(term)) { seen.add(term); out.push({ label, term }); }
+        });
+        return out;
+    }
+
+    /** True when the entry's prompt contains any excluded term as whole words. */
+    function matchesAnyExclude(entry, excludeTerms) {
+        if (!excludeTerms || !excludeTerms.length) return false;
+        const text = normalizePromptForKeywords(entry && entry.prompt);
+        return excludeTerms.some((item) => termRegex(typeof item === 'string' ? normalizePromptForKeywords(item) : item.term).test(text));
+    }
+
+    /** Keyword state of one entry: the per-key match, whether an Exclude term hits, and whether it counts as matched
+     *  (no excluded term, and the positive keys per `matchMode`; with no positive keys, simply "not excluded"). */
+    function keywordState(entry, keys, opts) {
+        const m = opts.matcher ? opts.matcher(entry) : matchEntryKeywords(entry, keys || []);
+        const excluded = m.excluded !== undefined ? !!m.excluded : matchesAnyExclude(entry, opts.excludeTerms);
+        const positive = keys && keys.length ? (opts.matchMode === 'any' ? m.anyMatched : m.allMatched) : true;
+        return { m, excluded, matched: !excluded && positive };
+    }
+
+    /** `Isolate matched`, Exclude and the clicked pills, all display-only.
+     *  `activePills`: {keyIndex: bucketIndex}, bucketIndex -1 = (none) for that key; `activePill` (legacy single pill):
+     *  {keyIndex, bucketIndex}, keyIndex -1 + bucketIndex -1 = unmatched. */
     function filterEntriesByKeywords(entries, keys, options) {
-        if (!keys || !keys.length) return entries.slice();
         const opts = options || {};
-        const match = opts.matcher || ((entry) => matchEntryKeywords(entry, keys));
+        const hasKeys = !!(keys && keys.length);
+        const hasExclude = !!(opts.excludeTerms && opts.excludeTerms.length);
+        if (!hasKeys && !hasExclude) return entries.slice();
+        const pills = opts.activePills ? Object.keys(opts.activePills).map((k) => [Number(k), opts.activePills[k]]) : [];
+        const pilled = pills.length > 0 || !!opts.activePill;
         return entries.filter((entry) => {
-            const m = match(entry);
-            if (opts.onlyMatched && !(opts.matchMode === 'any' ? m.anyMatched : m.allMatched)) return false;
+            const st = keywordState(entry, keys, opts);
+            if (st.excluded && (opts.onlyMatched || pilled)) return false;  // Exclude is always authoritative
+            if (!pilled) return !opts.onlyMatched || st.matched;  // no pill: Isolate matched decides
+            // explicit pills define the slice: the clicked bucket / (none) predicates, not the generic positive-key test
+            if (pills.some(([keyIndex, bucketIndex]) => st.m.indices[keyIndex] !== bucketIndex)) return false;
             const pill = opts.activePill;
             if (pill) {
-                if (pill.keyIndex < 0) return !m.anyMatched;
-                return m.indices[pill.keyIndex] === pill.bucketIndex;
+                if (pill.keyIndex < 0) return !st.m.anyMatched;
+                return st.m.indices[pill.keyIndex] === pill.bucketIndex;
             }
             return true;
         });
     }
 
-    /** Pill counts for the bar: All, one pill per bucket (per key), and Unmatched. */
+    /** Matched entries first (stable: each side keeps its current order), so non-matches and excluded entries sit below them. */
+    function promoteMatchedEntries(entries, keys, options) {
+        const opts = options || {};
+        if (!(keys && keys.length) && !(opts.excludeTerms && opts.excludeTerms.length)) return entries;
+        const top = [];
+        const rest = [];
+        entries.forEach((entry) => { (keywordState(entry, keys, opts).matched ? top : rest).push(entry); });
+        return top.concat(rest);
+    }
+
+    /** Pill counts for the bar: All, one pill per bucket (per key), a `(none)` pill per key, and Unmatched.
+     *  Entries hit by an Exclude term (`matcher` result `.excluded`) are not counted in the pills. */
     function keywordPillModel(entries, keys, matcher) {
         const match = matcher || ((entry) => matchEntryKeywords(entry, keys));
         const pills = [];
-        keys.forEach((key, keyIndex) => key.buckets.forEach((bucket, bucketIndex) => {
-            pills.push({ keyIndex, bucketIndex, label: (keys.length > 1 ? key.label + ': ' : '') + bucket.label, count: 0 });
-        }));
+        const nonePills = [];
+        keys.forEach((key, keyIndex) => {
+            key.buckets.forEach((bucket, bucketIndex) => {
+                pills.push({ keyIndex, bucketIndex, label: (keys.length > 1 ? key.label + ': ' : '') + bucket.label, count: 0 });
+            });
+            nonePills.push({ keyIndex, bucketIndex: -1, label: (keys.length > 1 ? key.label + ': ' : '') + '(none)', count: 0 });
+        });
         let unmatched = 0;
         entries.forEach((entry) => {
             const m = match(entry);
+            if (m.excluded) return;
             if (!m.anyMatched) unmatched += 1;
             m.indices.forEach((bucketIndex, keyIndex) => {
                 if (bucketIndex >= 0) pills.find((pill) => pill.keyIndex === keyIndex && pill.bucketIndex === bucketIndex).count += 1;
+                else nonePills[keyIndex].count += 1;
             });
         });
-        return { total: entries.length, pills, unmatched };
+        return { total: entries.length, pills, nonePills, unmatched };
     }
+
+    /** True when any log present in both snapshots changed (exists, mtime_ns or size). A log with no baseline is not a change. */
+    function statChanged(prev, next) {
+        if (!prev || !next) return false;
+        return Object.keys(next).some((log) => {
+            const a = prev[log];
+            const b = next[log];
+            return !!a && !!b && (!!a.exists !== !!b.exists || a.mtime_ns !== b.mtime_ns || a.size !== b.size);
+        });
+    }
+
+    // ---- inspector: the full prompt and every metadata row of one entry ----
+
+    const INSPECTOR_PROMPTS = [['Prompt', 'prompt'], ['Negative Prompt', 'negative_prompt'], ['Inpaint Prompt', ''], ['Outpaint Prompt', '']];
+
+    function metadataRows(entry) {
+        const rows = entry && Array.isArray(entry.metadata) ? entry.metadata : [];
+        return rows.filter((row) => Array.isArray(row) && row.length >= 2).map((row) => [String(row[0]), String(row[1] == null ? '' : row[1])]);
+    }
+
+    /** [{label, text}] for the non-empty prompt rows, never truncated. */
+    function inspectorPrompts(entry) {
+        const rows = metadataRows(entry);
+        const out = [];
+        INSPECTOR_PROMPTS.forEach(([label, flat]) => {
+            const row = rows.find((r) => r[0] === label);
+            const text = row ? row[1] : (flat && entry ? String(entry[flat] || '') : '');
+            if (text) out.push({ label, text });
+        });
+        return out;
+    }
+
+    /** `what`: 'prompt' (the full positive prompt) or 'all' (every `Label: Value` row). */
+    function inspectorCopyText(entry, what) {
+        if (!entry) return '';
+        if (what === 'prompt') { const found = inspectorPrompts(entry).find((p) => p.label === 'Prompt'); return found ? found.text : String(entry.prompt || ''); }
+        const rows = metadataRows(entry);
+        if (!rows.length) return inspectorPrompts(entry).map((p) => p.label + ': ' + p.text).join('\n');
+        return rows.map((r) => r[0] + ': ' + r[1]).join('\n');
+    }
+
+    function inspectorHtml(entry) {
+        if (!entry) return '<p class="nlp-muted">Click a card, or its Info button, to read its full prompt and settings.</p>';
+        const promptLabels = INSPECTOR_PROMPTS.map((p) => p[0]);
+        const facts = [entry.model, dimsText(entry), entry.seed ? 'Seed ' + entry.seed : '', entry.source_display || entry.source_log].filter(Boolean);
+        const prompts = inspectorPrompts(entry).map((p) => `
+            <div class="nlp-insp-prompt"><div class="nlp-insp-label">${escapeHtml(p.label)}</div><div class="nlp-insp-text">${escapeHtml(p.text)}</div></div>`).join('');
+        const rows = metadataRows(entry).filter((r) => !promptLabels.includes(r[0]));
+        const grid = rows.length
+            ? `<dl class="nlp-insp-grid">${rows.map((r) => `<div class="nlp-insp-row"><dt>${escapeHtml(r[0])}</dt><dd>${escapeHtml(r[1])}</dd></div>`).join('')}</dl>` : '';
+        return `
+            <div class="nlp-insp-head">
+                <strong class="nlp-insp-name" title="${escapeHtml(entry.filename)}">${escapeHtml(entry.filename)}</strong>
+                <span class="nlp-muted nlp-insp-facts">${facts.map(escapeHtml).join(' · ')}</span>
+                <span class="nlp-spacer"></span>
+                <button type="button" class="nlp-mini" data-act="inspect-copy" data-what="prompt">Copy Prompt</button>
+                <button type="button" class="nlp-mini" data-act="inspect-copy" data-what="all">Copy All</button>
+                <button type="button" class="nlp-mini" data-act="inspect-close">Close</button>
+            </div>
+            ${prompts}${grid}`;
+    }
+
+    /** Stable id of an entry across reloads (the gallery's `_key` is only its position). */
+    function entryStableId(entry) { return String(entry.source_log) + '#' + String(entry.entry_id != null && entry.entry_id !== '' ? entry.entry_id : entry.filename); }
 
     function entryLogFolderSpec(log) {
         if (!log) return '';
@@ -309,6 +426,8 @@
             sameScaleWidth, previewSrc, lockLabel, compareItemFor, backfillTargetFor, rawLogUrl, groupLogsByRoot, computeResolutions,
             normalizePromptForKeywords, parseKeywordSpec, matchEntryKeywords, filterEntriesByKeywords, keywordPillModel, entryLogFolderSpec,
             scopeSpec, splitSpec, remapSpec, entryPickId,
+            parseExcludeTerms, matchesAnyExclude, promoteMatchedEntries, statChanged,
+            metadataRows, inspectorPrompts, inspectorCopyText, inspectorHtml, entryStableId,
         };
     }
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -331,6 +450,7 @@
 
     const API = '/api/logs';
     const POLL_MS = 500;
+    const AUTO_REFRESH_MS = 3000;  // stat-poll period of the Auto live refresh (single os.stat per loaded log)
     const LIST_MAX_AGE_MS = 30000;  // a list older than this is rescanned when the tab is shown again, never on a timer
 
     async function api(path, options) {
@@ -358,11 +478,13 @@
                 addFolder: { open: false, path: '', label: '', error: '', busy: false, picking: false, browse: null },
                 backfill: { state: 'idle' }, cacheBuster: '', listLoading: false, fullscreen: false, sidebarHidden: false,
                 entries: [], resolutions: [], loadedLogs: [], loading: false, galleryError: '',
-                sort: 'log', reverse: false, group: 'none', resolution: 'all',
+                sort: 'log', reverse: false, group: 'none', separateLogs: false, resolution: 'all',
                 layout: 'uniform', size: 220, scale: 30,
                 captions: { model: true, prompt: false, filename: false, source: false },
                 notice: '',
-                kw: { open: false, text: '', keys: [], onlyMatched: false, matchMode: 'all', pill: null },
+                kw: { open: false, text: '', keys: [], excludeText: '', excludeTerms: [], onlyMatched: true, matchMode: 'all', pill: null, pills: {} },
+                inspectOpen: false, inspectedKey: null,
+                autoRefresh: false, autoRefreshUserOverride: false, loadedStats: {}, reloading: false,
                 unloggedFolders: [], syncPlan: null, fixPlan: null,
                 hidden: loadHidden(), showHidden: false,
                 picked: new Set(), anchorKey: null, orgPlans: { transfer: null, rename: null, empty: null, delete: null },
@@ -370,14 +492,22 @@
             this._kwCache = null;
             this.pollTimer = null;
             this.noticeTimer = null;
+            this.autoTimer = null;
+            this._statBusy = false;
+            this._loadEpoch = 0;  // bumped by every full load; a slower reload that began earlier must not overwrite it
+            this._intersecting = true;
+            this._inspectorHtml = null;
             this._portaling = false;  // true while the element is moved between its tab slot and the full-screen host
+            this._disconnected = false;  // true once really removed from the page (not a Full Screen move): late responses then do nothing
             this._anchor = null;
             this._fsHost = null;
             this.onKeydown = (event) => this.handleKeydown(event);
+            this.onVisibility = () => { if (this.isPanelActive()) this.autoTick(); };
         }
 
         connectedCallback() {
             if (this._portaling) return;
+            this._disconnected = false;
             if (this.dataset.ready) return;
             this.dataset.ready = '1';
             this.buildSkeleton();
@@ -385,12 +515,15 @@
             this.addEventListener('change', (event) => this.handleChange(event));
             this.addEventListener('input', (event) => this.handleInput(event));
             document.addEventListener('keydown', this.onKeydown);
+            document.addEventListener('visibilitychange', this.onVisibility);
             // The list is scanned when the tab is shown and the list is missing or older than LIST_MAX_AGE_MS, so an
             // Output Folder change shows up on the next visit. Never on a timer: a rescan walks the whole outputs tree,
             // which a cloud drive cannot afford. Refresh and a finished backfill also rescan.
             if (typeof IntersectionObserver === 'function') {
                 this.observer = new IntersectionObserver((records) => {
-                    if (records.some((r) => r.isIntersecting)) this.ensureListLoaded();
+                    const last = records[records.length - 1];
+                    if (last) this._intersecting = !!last.isIntersecting;
+                    if (records.some((r) => r.isIntersecting)) { this.ensureListLoaded(); this.autoTick(); }  // back on the tab: one immediate check
                 });
                 this.observer.observe(this);
             } else {
@@ -400,9 +533,13 @@
 
         disconnectedCallback() {
             if (this._portaling) return;
+            this._disconnected = true;
             document.body.classList.remove('nlp-fullscreen-open');
             document.removeEventListener('keydown', this.onKeydown);
+            document.removeEventListener('visibilitychange', this.onVisibility);
             window.clearInterval(this.pollTimer);
+            window.clearInterval(this.autoTimer);
+            this.autoTimer = null;
             window.clearTimeout(this.noticeTimer);
             if (this.observer) this.observer.disconnect();
         }
@@ -451,6 +588,7 @@
                                 <option value="keywords">Keywords</option>
                             </select></label>
                             <label class="nlp-check"><input type="checkbox" data-role="reverse"> Reverse</label>
+                            <label class="nlp-check" title="With several logs loaded: keep each log in its own block under its name, logs in the order they were loaded (a new log goes last), and sort inside each block"><input type="checkbox" data-role="separate-logs"> Keep logs apart</label>
                             <label>Group <select data-role="group">
                                 <option value="none">None</option><option value="size">By Size (W×H)</option>
                                 <option value="model">By Model</option><option value="source">By Source Log</option><option value="keyword">By Keyword</option>
@@ -463,11 +601,14 @@
                             <button type="button" class="nlp-btn" data-act="toggle-fullscreen" title="Fill the browser window (Esc to exit)">Full Screen</button>
                         </div>
                         <div class="nlp-kw-panel" data-role="kw-panel" hidden>
+                            <label class="nlp-kw-label">Positive / Sort keywords</label>
                             <textarea data-role="kw-spec" rows="2" spellcheck="false" placeholder="One sort key per line, e.g. classroom | school, street, station"></textarea>
+                            <label class="nlp-kw-label" title="Entries whose prompt has none of these words; comma, | or new line separated. e.g. from above, from below isolates the blank choice of [[ , from above, from below]]">Exclude (NOT)</label>
+                            <input type="text" data-role="kw-exclude" spellcheck="false" autocomplete="off" placeholder="Words the prompt must not contain, e.g. from above, from below">
                             <div class="nlp-kw-controls">
                                 <button type="button" class="nlp-btn nlp-primary" data-act="kw-apply" title="Apply (Enter in the box; Shift+Enter for a new line)">Apply</button>
                                 <button type="button" class="nlp-btn" data-act="kw-clear">Clear</button>
-                                <label class="nlp-check" title="Hide entries that do not match (display only; the log is not changed)"><input type="checkbox" data-role="kw-only-matched"> Only matched</label>
+                                <label class="nlp-check" title="Show only the matching images; unchecked, matches still sit on top (display only; the log is not changed)"><input type="checkbox" data-role="kw-only-matched"> Isolate matched</label>
                                 <select data-role="kw-match-mode" hidden><option value="all">Match all keys</option><option value="any">Match any key</option></select>
                             </div>
                             <div class="nlp-kw-pills" data-role="kw-pills"></div>
@@ -483,6 +624,9 @@
                                 <label class="nlp-check"><input type="checkbox" data-caption="filename"> Filename</label>
                                 <label class="nlp-check"><input type="checkbox" data-caption="source"> Source</label>
                             </span>
+                            <button type="button" class="nlp-btn" data-act="toggle-inspect" data-role="inspect-btn" title="Read the full prompt and settings of an image (click a card, or its Info button)">Inspect</button>
+                            <button type="button" class="nlp-btn" data-act="reload-gallery" data-role="reload-btn" title="Read the loaded logs again, keeping sort, filters, keywords, selection and scroll" disabled>Reload</button>
+                            <label class="nlp-check" title="Reload by itself when a loaded log changes (checks only the loaded log files, and only while this tab is visible)"><input type="checkbox" data-role="auto-refresh" disabled> Auto</label>
                             <span class="nlp-spacer"></span>
                             <button type="button" class="nlp-btn" data-act="pick-visible" title="Select every image shown in the gallery">Select Visible</button>
                             <button type="button" class="nlp-btn" data-act="pick-clear" disabled>Clear Sel</button>
@@ -494,6 +638,7 @@
                         <div class="nlp-lane" data-role="lane" hidden></div>
                         <div class="nlp-org nlp-transfer" data-role="org-transfer" hidden></div>
                         <p class="nlp-notice" data-role="notice"></p>
+                        <div class="nlp-inspector" data-role="inspector" hidden></div>
                         <div class="nlp-gallery-scroll"><div data-role="gallery"></div></div>
                     </section>
                 </div>`;
@@ -547,6 +692,8 @@
                 this.state.addFolder.label = target.value;
             } else if (target.matches('[data-role="kw-spec"]')) {
                 this.state.kw.text = target.value;
+            } else if (target.matches('[data-role="kw-exclude"]')) {
+                this.state.kw.excludeText = target.value;
             } else if (target.matches('[data-role="size"]')) {
                 const value = Number(target.value);
                 if (this.state.layout === 'same-scale') this.state.scale = value; else this.state.size = value;
@@ -575,6 +722,7 @@
             if (role === 'sync-previews') { if (this.state.syncPlan) this.state.syncPlan.previews = target.checked; return; }
             if (role === 'sync-target') { this.rerunSync({ targetLog: target.value || null }); return; }
             if (role === 'kw-only-matched') { this.state.kw.onlyMatched = target.checked; this.afterKeywordChange(); return; }
+            if (role === 'auto-refresh') { this.setAutoRefresh(target.checked, true); return; }
             if (role === 'kw-match-mode') { this.state.kw.matchMode = target.value === 'any' ? 'any' : 'all'; this.afterKeywordChange(); return; }
             if (role === 'hide-missing') {
                 this.state.hideMissing = target.checked;
@@ -588,6 +736,7 @@
             if (role === 'sort') this.state.sort = target.value;
             else if (role === 'reverse') this.state.reverse = target.checked;
             else if (role === 'group') this.state.group = target.value;
+            else if (role === 'separate-logs') this.state.separateLogs = target.checked;
             else if (role === 'resolution') this.state.resolution = target.value;
             else if (role === 'layout') { this.state.layout = target.value; this.syncSizeControl(); }
             else return;
@@ -601,7 +750,10 @@
                 return;
             }
             const card = event.target.closest('.nlp-card');
-            if (card && !event.target.closest('a, button, input')) this.pickByClick(card.dataset.key, event);
+            if (card && !event.target.closest('a, button, input')) {
+                this.pickByClick(card.dataset.key, event);
+                if (this.state.inspectOpen) this.inspectByKey(card.dataset.key);
+            }
         }
 
         runAction(act, node, event) {
@@ -622,6 +774,11 @@
             else if (act === 'load-checked') this.loadLogs(this.state.logs.filter((l) => this.state.checked.has(l.rel_log)).map((l) => l.rel_log));
             else if (act === 'cancel-backfill') this.cancelBackfill();
             else if (act === 'stage') { event.stopPropagation(); this.stageEntry(node); }
+            else if (act === 'inspect') { event.stopPropagation(); this.state.inspectOpen = true; this.inspectByKey(node.dataset.key); }
+            else if (act === 'toggle-inspect') { this.state.inspectOpen = !this.state.inspectOpen; this.renderInspector(); this.refreshInspectMarks(); }
+            else if (act === 'inspect-close') { this.state.inspectOpen = false; this.renderInspector(); this.refreshInspectMarks(); }
+            else if (act === 'inspect-copy') this.copyInspected(node.dataset.what);
+            else if (act === 'reload-gallery') this.reloadLoadedLogs({ silent: false });
             else if (act === 'pick-visible') this.pickVisible();
             else if (act === 'pick-clear') this.pickClear();
             else if (act === 'lane-select') this.laneSelect(node.dataset.kind, node.dataset.target || '');
@@ -635,7 +792,10 @@
             else if (act === 'org-close') this.closeOrg(node.dataset.panel);
             else if (act === 'open-compare') this.openCompare();
             else if (act === 'clear-gallery') {
-                Object.assign(this.state, { entries: [], resolutions: [], loadedLogs: [], picked: new Set(), anchorKey: null, galleryError: '', resolution: 'all' });
+                this.supersedeLoads();  // a load or reload still in flight is dropped and must not leave Loading/Reloading on
+                Object.assign(this.state, { entries: [], resolutions: [], loadedLogs: [], loadedStats: {}, picked: new Set(), anchorKey: null, inspectedKey: null, galleryError: '', resolution: 'all', autoRefresh: false, autoRefreshUserOverride: false });
+                this.syncAutoTimer();
+                this.updateReloadUI();
                 this.renderResolutionOptions();
                 this.renderGallery();
             }
@@ -735,9 +895,8 @@
 
         handleKeydown(event) {
             const box = event.target;
-            if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && box && box.matches && box.matches('[data-role="kw-spec"]') && this.contains(box)) {
+            if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && box && box.matches && box.matches('[data-role="kw-spec"], [data-role="kw-exclude"]') && this.contains(box)) {
                 event.preventDefault();
-                this.state.kw.text = box.value;
                 this.applyKeywords();
                 return;
             }
@@ -1502,27 +1661,32 @@
             this.renderOrg(panel);
         }
 
-        orgRequest(panel) {
-            const p = this.planFor(panel);
+        orgRequest(panel, plan) {
+            const p = plan || this.planFor(panel);
             if (panel === 'transfer') return ['/transfer', { mode: 'move', entries: p.entries, dest_folder: scopeSpec(p.root, String(p.folder || '').trim()), dest_log_name: p.name || 'log.html', delete_empty: true }];
             if (panel === 'empty') return ['/delete-empty', { logs: p.logs }];
             if (panel === 'delete') return p.kind === 'folder' ? ['/delete-folder', { folder: p.target, confirm: true }] : ['/delete-log', { log: p.target }];
             return p.kind === 'folder' ? ['/rename-folder', { folder: p.target, new_name: p.name }] : ['/rename-log', { log: p.target, new_name: p.name }];
         }
 
-        async checkOrg(panel) {
+        checkOrg(panel) {
             const p = this.planFor(panel);
-            if (!p) return;
-            p.busy = true; p.error = ''; p.result = null;
-            this.renderOrg(panel);
-            try {
-                const [path, body] = this.orgRequest(panel);
-                p.result = await postJson(path, Object.assign(body, { dry_run: true }));
-            } catch (error) {
-                p.error = error.message;
-            }
-            p.busy = false;
-            if (this.state.orgPlans[panel] === p) this.renderOrg(panel);
+            if (!p || p.applying) return Promise.resolve();  // no new check while the real action is running
+            p.busy = true; p.error = '';
+            const run = (async () => {
+                let result = null;
+                let error = '';
+                try {
+                    const [path, body] = this.orgRequest(panel);
+                    result = await postJson(path, Object.assign(body, { dry_run: true }));
+                } catch (err) { error = err.message; }
+                if (p.pending !== run) return;  // a newer check took over
+                p.result = result; p.error = error; p.busy = false; p.pending = null;
+                if (this.state.orgPlans[panel] === p) this.renderOrg(panel);
+            })();
+            p.pending = run;
+            this.renderOrg(panel);  // after p.pending is set: the button state depends on an actual pending check
+            return run;
         }
 
         orgCanApply(panel, r) {
@@ -1535,19 +1699,25 @@
 
         async applyOrg(panel) {
             const p = this.planFor(panel);
+            if (p && p.pending && !p.done) {
+                await p.pending;  // pressing Move right after typing: the box's change event started a check; wait for it
+                if (this.state.orgPlans[panel] !== p) return;  // Cancel (or a newer plan) took over while waiting: this press is void
+            }
             if (!p || p.busy || p.done || !this.orgCanApply(panel, p.result)) return;
-            p.busy = true; p.error = '';
+            p.busy = true; p.applying = true; p.error = '';
             this.renderOrg(panel);
             try {
-                const [path, body] = this.orgRequest(panel);
+                const [path, body] = this.orgRequest(panel, p);
                 const out = await postJson(path, Object.assign(body, { dry_run: false }));
-                p.done = out; p.busy = false;
+                p.done = out; p.busy = false; p.applying = false;
+                this.supersedeLoads();  // the logs just changed on disk: a load or reload that began before this is stale
+                this.updateReloadUI();
                 this.renderOrg(panel);
                 if (panel === 'rename') await this.afterRename(p, out);
                 else if (panel === 'delete') await this.afterDelete(p);
                 else await this.afterOrganize(panel, out);
             } catch (error) {
-                p.busy = false; p.error = error.message;
+                p.busy = false; p.applying = false; p.error = error.message;
                 this.renderOrg(panel);
             }
         }
@@ -1651,29 +1821,49 @@
             if (!node) return;
             const p = this.planFor(panel);
             node.hidden = !p;
-            if (!p) { node.innerHTML = ''; return; }
+            if (!p) { node.innerHTML = ''; node._orgPlan = null; return; }
             const moved = panel === 'transfer' ? p.entries.length + ' image' + (p.entries.length === 1 ? '' : 's') : '';
             const title = { transfer: p.fixed ? 'Move ' + moved + ' to ' + p.label : 'Move ' + moved + ' to a new or other log', rename: p.kind === 'folder' ? 'Rename folder' : 'Rename log file', empty: 'Delete empty logs', delete: p.kind === 'folder' ? 'Delete folder' : 'Delete log' }[panel];
             if (p.done) {
                 const r = p.done;
                 const text = panel === 'empty' ? `Deleted ${(r.totals || {}).deleted || 0} empty log(s).` : panel === 'rename' ? 'Renamed.' : panel === 'delete' ? 'Deleted.' : `${r.entries_count} image${r.entries_count === 1 ? '' : 's'} moved.`;
                 node.innerHTML = `<strong>${escapeHtml(title)}: done</strong><p>${text}</p><div class="nlp-af-actions"><button type="button" class="nlp-btn" data-act="org-close" data-panel="${panel}">Close</button></div>`;
+                node._orgPlan = p; node._orgDone = true;
                 return;
             }
-            const note = '';
             const body = p.busy && !p.result ? '<p class="nlp-muted">Checking…</p>' : (p.result ? this.orgSummary(panel, p, p.result) : '');
             const verb = { transfer: 'Move', rename: 'Rename', empty: 'Delete', delete: 'Delete' }[panel];
-            node.innerHTML = `
-                <strong>${escapeHtml(title)}${panel === 'rename' ? ': <span class="nlp-muted">' + escapeHtml(p.current) + '</span>' : ''}</strong>
-                ${this.orgFields(panel, p)}
-                ${note}
-                ${body}
-                ${p.error ? `<p class="nlp-error">${escapeHtml(p.error)}</p>` : ''}
-                <div class="nlp-af-actions">
-                    <button type="button" class="nlp-btn" data-act="org-check" data-panel="${panel}"${p.busy ? ' disabled' : ''}>Check</button>
-                    <button type="button" class="nlp-btn nlp-primary" data-act="org-confirm" data-panel="${panel}"${this.orgCanApply(panel, p.result) && !p.busy ? '' : ' disabled'}>${verb}</button>
-                    <button type="button" class="nlp-btn" data-act="org-close" data-panel="${panel}">Cancel</button>
-                </div>`;
+            const fields = this.orgFields(panel, p);
+            const status = (p.error ? `<p class="nlp-error">${escapeHtml(p.error)}</p>` : '') + (p.busy && p.result ? '<p class="nlp-muted">Checking…</p>' : '');
+            // A Move/Rename pressed right after typing is allowed only while the check that typing started is still running (it waits
+            // for it); never while the real action is under way.
+            const textPanel = panel === 'transfer' || panel === 'rename';
+            const confirmOff = !(this.orgCanApply(panel, p.result) && !p.busy) && !(textPanel && !!p.pending && !p.applying && !p.done);
+            const title2 = `<strong>${escapeHtml(title)}${panel === 'rename' ? ': <span class="nlp-muted">' + escapeHtml(p.current) + '</span>' : ''}</strong>`;
+            // Re-render in place: replacing the inputs or buttons while a press is under way (the blur that follows typing starts a
+            // check) swallows the press and drops the caret, so each part is rewritten only when its text really changed.
+            if (node._orgPlan !== p || node._orgDone) {
+                node.innerHTML = `
+                    <span data-part="title"></span><div data-part="fields"></div><div data-part="body"></div><div data-part="status"></div>
+                    <div class="nlp-af-actions">
+                        <button type="button" class="nlp-btn" data-act="org-check" data-panel="${panel}">Check</button>
+                        <button type="button" class="nlp-btn nlp-primary" data-act="org-confirm" data-panel="${panel}">${verb}</button>
+                        <button type="button" class="nlp-btn" data-act="org-close" data-panel="${panel}">Cancel</button>
+                    </div>`;
+                node._orgPlan = p; node._orgDone = false; node._orgParts = {};
+            }
+            const put = (part, html) => {
+                if (node._orgParts[part] === html) return;
+                node._orgParts[part] = html;
+                const target = node.querySelector(`[data-part="${part}"]`);
+                if (target) target.innerHTML = html;
+            };
+            put('title', title2); if (!textPanel || node._orgParts.fields === undefined) put('fields', fields);  // typed boxes are never rewritten (their value is the user's)
+            put('body', body); put('status', status);
+            const check = node.querySelector('[data-act="org-check"]');
+            const confirm = node.querySelector('[data-act="org-confirm"]');
+            if (check) check.disabled = !!p.busy;
+            if (confirm) confirm.disabled = confirmOff;
         }
 
         orgChange(target) {
@@ -1764,18 +1954,24 @@
 
         async loadLogs(rels, keepCompare) {
             if (!rels.length) { this.notify('Check at least one log first.'); return; }
+            const epoch = this._loadEpoch += 1;
             this.state.loading = true;
+            this.state.reloading = false;  // a reload still in flight is now superseded and will not settle it
             this.state.galleryError = '';
+            this.updateReloadUI();
             this.renderGallery();
             try {
                 const payload = await postJson('/entries', { logs: rels, preserve_order: true, probe_headers: true });
+                if (epoch !== this._loadEpoch) return;  // a newer load took over
                 this.state.anchorKey = null;
                 this.state.entries = (payload.entries || []).map((entry, index) => Object.assign(entry, { _key: String(index) }));
                 this.state.resolutions = payload.resolutions || [];
                 this.state.loadedLogs = (payload.logs || []).map((l) => l.rel_log);
+                this.adoptStats(payload.logs);
                 if (!keepCompare) { this.state.checked = new Set(); this.renderList(); }  // loaded: the gallery now holds them, the list ticks are spent
                 if (!this.state.resolutions.some((r) => r.key === this.state.resolution)) this.state.resolution = 'all';
             } catch (error) {
+                if (epoch !== this._loadEpoch) return;
                 this.state.galleryError = 'Could not load logs: ' + error.message;
             }
             this.state.loading = false;
@@ -1783,23 +1979,197 @@
             this.renderGallery();
         }
 
+        // ---- reload and Auto live refresh -------------------------------
+
+        /** Remember each loaded log's (exists, mtime_ns, size) as read, and switch Auto on for a log in use unless the user chose. */
+        adoptStats(logSummaries) {
+            const s = this.state;
+            s.loadedStats = {};
+            (logSummaries || []).forEach((log) => { if (log.stat) s.loadedStats[log.rel_log] = log.stat; });
+            if (!s.autoRefreshUserOverride) s.autoRefresh = (logSummaries || []).some((log) => log.lock && log.lock.locked);
+            this.syncAutoTimer();
+        }
+
+        setAutoRefresh(on, byUser) {
+            this.state.autoRefresh = !!on;
+            if (byUser) this.state.autoRefreshUserOverride = true;
+            this.syncAutoTimer();
+            this.updateReloadUI();
+            if (on) this.autoTick();
+        }
+
+        /** The timer exists only while Auto is on and logs are loaded; each tick still checks the tab and panel are visible. */
+        syncAutoTimer() {
+            const want = !this._disconnected && this.state.autoRefresh && this.state.loadedLogs.length > 0;
+            if (want && !this.autoTimer) this.autoTimer = window.setInterval(() => this.autoTick(), AUTO_REFRESH_MS);
+            else if (!want && this.autoTimer) { window.clearInterval(this.autoTimer); this.autoTimer = null; }
+        }
+
+        isPanelActive() {
+            return document.visibilityState !== 'hidden' && (this.state.fullscreen || this._intersecting !== false);
+        }
+
+        /** Bump the load generation: any load or reload that began earlier is now stale, and its busy flags are settled here. */
+        supersedeLoads() {
+            this._loadEpoch += 1;
+            this.state.loading = false;
+            this.state.reloading = false;
+        }
+
+        async autoTick() {
+            const s = this.state;
+            if (this._disconnected || !s.autoRefresh || !s.loadedLogs.length || s.loading || s.reloading || this._statBusy || !this.isPanelActive()) return;
+            const epoch = this._loadEpoch;
+            const asked = s.loadedLogs.slice();
+            // The /stat answer is only acted on if nothing it was asked for has changed meanwhile.
+            const stillValid = () => !this._disconnected && epoch === this._loadEpoch && s.autoRefresh && this.isPanelActive()
+                && !s.loading && !s.reloading && s.loadedLogs.join('\n') === asked.join('\n');
+            this._statBusy = true;
+            try {
+                const payload = await postJson('/stat', { logs: asked });
+                if (!stillValid()) return;  // another load, Clear, Auto off, a hidden tab or a removed panel in the meantime
+                if (statChanged(s.loadedStats, payload.logs)) {
+                    const ok = await this.reloadLoadedLogs({ silent: true });
+                    if (!ok && stillValid()) Object.keys(payload.logs || {}).forEach((rel) => { s.loadedStats[rel] = payload.logs[rel]; });  // do not retry the same failure every tick
+                }
+            } catch (error) { /* quiet: the next tick tries again */ }
+            finally { this._statBusy = false; }
+        }
+
+        /** Read the loaded logs again in place. Returns true when the gallery was refreshed. */
+        async reloadLoadedLogs(options) {
+            const s = this.state;
+            const silent = !!(options && options.silent);
+            if (s.reloading || s.loading || !s.loadedLogs.length) return false;
+            const epoch = this._loadEpoch;
+            s.reloading = true;
+            this.updateReloadUI();
+            const scroller = this.$('.nlp-gallery-scroll');
+            const top = scroller ? scroller.scrollTop : 0;
+            let ok = false;
+            try {
+                const payload = await postJson('/entries', { logs: s.loadedLogs, preserve_order: true, probe_headers: true });
+                if (epoch !== this._loadEpoch) return false;  // a newer owner (Load, Move, Clean, Clear...) took over: its state, scroll and busy flags stand
+                const old = s.entries;
+                const stable = new Map(old.map((e) => [entryPickId(e), entryStableId(e)]));
+                const next = (payload.entries || []).map((entry, index) => Object.assign(entry, { _key: String(index) }));
+                const byStable = new Map(next.map((e) => [entryStableId(e), e]));
+                const picked = new Set();
+                s.picked.forEach((id) => { const e = byStable.get(stable.get(id)); if (e) picked.add(entryPickId(e)); });
+                const anchor = old.find((e) => e._key === s.anchorKey);
+                const anchored = anchor && byStable.get(entryStableId(anchor));
+                s.picked = picked;
+                s.anchorKey = anchored ? anchored._key : null;
+                s.entries = next;
+                s.resolutions = payload.resolutions || [];
+                s.loadedLogs = (payload.logs || []).map((l) => l.rel_log);
+                if (!s.resolutions.some((r) => r.key === s.resolution)) s.resolution = 'all';
+                this.adoptStats(payload.logs);
+                const delta = next.length - old.length;
+                if (!silent) this.notify(delta > 0 ? 'Updated (+' + delta + ' images)' : (delta < 0 ? 'Updated (' + delta + ' images)' : 'Reloaded (no new images)'));
+                else this.notify(delta > 0 ? 'Updated (+' + delta + ' images)' : (delta < 0 ? 'Updated (' + delta + ' images)' : 'Updated'));
+                ok = true;
+            } catch (error) {
+                if (epoch !== this._loadEpoch) return false;  // superseded: say nothing, touch nothing
+                if (!silent) this.notify('Could not reload: ' + error.message);
+            }
+            s.reloading = false;
+            this.renderResolutionOptions();
+            this.renderGallery();
+            if (scroller) scroller.scrollTop = top;
+            return ok;
+        }
+
+        updateReloadUI() {
+            const s = this.state;
+            const reload = this.$('[data-role="reload-btn"]');
+            if (reload) { reload.disabled = !s.loadedLogs.length || s.reloading; reload.textContent = s.reloading ? 'Reloading…' : 'Reload'; }
+            const auto = this.$('[data-role="auto-refresh"]');
+            if (auto) { auto.disabled = !s.loadedLogs.length; auto.checked = !!s.autoRefresh; }
+        }
+
+        // ---- inspector -------------------------------------------------
+
+        inspectedEntry() {
+            const id = this.state.inspectedKey;
+            return id ? this.state.entries.find((e) => entryStableId(e) === id) || null : null;
+        }
+
+        inspectByKey(key) {
+            const entry = this.state.entries.find((e) => e._key === key);
+            if (!entry) return;
+            this.state.inspectedKey = entryStableId(entry);
+            this.renderInspector();
+            this.refreshInspectMarks();
+        }
+
+        renderInspector() {
+            const node = this.$('[data-role="inspector"]');
+            const button = this.$('[data-role="inspect-btn"]');
+            if (button) button.classList.toggle('nlp-primary', this.state.inspectOpen);
+            if (!node) return;
+            node.hidden = !this.state.inspectOpen;
+            if (!this.state.inspectOpen) { this._inspectorHtml = null; return; }
+            const html = inspectorHtml(this.inspectedEntry());
+            if (html === this._inspectorHtml) return;  // unchanged: keep the reader's text selection and scroll
+            this._inspectorHtml = html;
+            node.innerHTML = html;
+        }
+
+        refreshInspectMarks() {
+            const open = this.state.inspectOpen;
+            this.querySelectorAll('.nlp-card').forEach((card) => {
+                const entry = this.state.entries.find((e) => e._key === card.dataset.key);
+                if (card.classList) card.classList.toggle('is-inspected', open && !!entry && entryStableId(entry) === this.state.inspectedKey);
+            });
+        }
+
+        async copyInspected(what) {
+            const text = inspectorCopyText(this.inspectedEntry(), what === 'prompt' ? 'prompt' : 'all');
+            if (!text) { this.notify('Nothing to copy.'); return; }
+            let done = false;
+            try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); done = true; } } catch (error) { done = false; }
+            if (!done) {
+                const area = document.createElement('textarea');
+                area.value = text;
+                area.style.cssText = 'position:fixed;left:-9999px;top:0';
+                document.body.appendChild(area);
+                area.select();
+                try { done = document.execCommand('copy'); } catch (error) { done = false; }
+                document.body.removeChild(area);
+            }
+            this.notify(done ? (what === 'prompt' ? 'Prompt copied' : 'Prompt and settings copied') : 'Could not copy; select the text and copy it.');
+        }
+
         // ---- keywords --------------------------------------------------
 
+        kwActive() { return this.state.kw.keys.length > 0 || this.state.kw.excludeTerms.length > 0; }
+
+        /** Per-key match plus whether an Exclude term hits (cached per entry until the rules change). */
         kwMatch(entry) {
-            const keys = this.state.kw.keys;
-            if (!this._kwCache || this._kwCache.keys !== keys) this._kwCache = { keys, map: new WeakMap() };
+            const { keys, excludeTerms } = this.state.kw;
+            if (!this._kwCache || this._kwCache.keys !== keys || this._kwCache.excludeTerms !== excludeTerms) this._kwCache = { keys, excludeTerms, map: new WeakMap() };
             let m = this._kwCache.map.get(entry);
-            if (!m) { m = matchEntryKeywords(entry, keys); this._kwCache.map.set(entry, m); }
+            if (!m) { m = Object.assign(matchEntryKeywords(entry, keys), { excluded: matchesAnyExclude(entry, excludeTerms) }); this._kwCache.map.set(entry, m); }
             return m;
+        }
+
+        kwOptions(extra) {
+            const kw = this.state.kw;
+            return Object.assign({ onlyMatched: kw.onlyMatched, matchMode: kw.matchMode, excludeTerms: kw.excludeTerms, matcher: (e) => this.kwMatch(e) }, extra || {});
         }
 
         applyKeywords() {
             const kw = this.state.kw;
             const box = this.$('[data-role="kw-spec"]');
             if (box) kw.text = box.value;
+            const exclude = this.$('[data-role="kw-exclude"]');
+            if (exclude) kw.excludeText = exclude.value;
             kw.keys = parseKeywordSpec(kw.text);
+            kw.excludeTerms = parseExcludeTerms(kw.excludeText);
             kw.pill = null;
-            if (kw.keys.length && this.state.sort === 'log') {
+            kw.pills = {};
+            if (kw.keys.length && this.state.sort !== 'keywords') {  // matches rise to the top at once, whatever the sort was; the user may change it afterwards
                 this.state.sort = 'keywords';
                 const select = this.$('[data-role="sort"]');
                 if (select) select.value = 'keywords';
@@ -1809,9 +2179,11 @@
 
         clearKeywords() {
             const kw = this.state.kw;
-            Object.assign(kw, { text: '', keys: [], pill: null, onlyMatched: false });
+            Object.assign(kw, { text: '', keys: [], excludeText: '', excludeTerms: [], pill: null, pills: {}, onlyMatched: true });
             const box = this.$('[data-role="kw-spec"]');
             if (box) box.value = '';
+            const exclude = this.$('[data-role="kw-exclude"]');
+            if (exclude) exclude.value = '';
             if (this.state.sort === 'keywords') {
                 this.state.sort = 'log';
                 const select = this.$('[data-role="sort"]');
@@ -1820,11 +2192,19 @@
             this.afterKeywordChange();
         }
 
+        /** One pill per key (a bucket, or `(none)` = bucketIndex -1), combinable across keys; Unmatched (-1/-1) stands alone; All clears. */
         clickKeywordPill(keyIndex, bucketIndex) {
             const kw = this.state.kw;
-            if (keyIndex === undefined || keyIndex === '' || keyIndex === null) { kw.pill = null; this.afterKeywordChange(); return; }
-            const pill = { keyIndex: Number(keyIndex), bucketIndex: Number(bucketIndex) };
-            kw.pill = kw.pill && kw.pill.keyIndex === pill.keyIndex && kw.pill.bucketIndex === pill.bucketIndex ? null : pill;
+            if (keyIndex === undefined || keyIndex === '' || keyIndex === null) { kw.pill = null; kw.pills = {}; this.afterKeywordChange(); return; }
+            const k = Number(keyIndex);
+            const b = Number(bucketIndex);
+            if (k < 0) {
+                kw.pills = {};
+                kw.pill = kw.pill ? null : { keyIndex: -1, bucketIndex: -1 };
+            } else {
+                kw.pill = null;
+                if (kw.pills[k] === b) delete kw.pills[k]; else kw.pills[k] = b;
+            }
             this.afterKeywordChange();
         }
 
@@ -1842,7 +2222,10 @@
             if (!panel) return;
             panel.hidden = !kw.open;
             const button = this.$('[data-role="kw-btn"]');
-            if (button) button.textContent = kw.keys.length ? 'Keywords (' + kw.keys.length + ')' : 'Keywords';
+            if (button) {
+                const parts = [kw.keys.length ? kw.keys.length + '+' : '', kw.excludeTerms.length ? kw.excludeTerms.length + '-' : ''].filter(Boolean);
+                button.textContent = parts.length ? 'Keywords (' + parts.join(' / ') + ')' : 'Keywords';
+            }
             const mode = this.$('[data-role="kw-match-mode"]');
             if (mode) { mode.hidden = kw.keys.length < 2; mode.value = kw.matchMode; }
             const only = this.$('[data-role="kw-only-matched"]');
@@ -1851,32 +2234,38 @@
             if (!bar) return;
             if (!kw.keys.length || !this.state.entries.length) { bar.innerHTML = ''; return; }
             const model = keywordPillModel(this.keywordPool(), kw.keys, (entry) => this.kwMatch(entry));
-            const active = (keyIndex, bucketIndex) => !!kw.pill && kw.pill.keyIndex === keyIndex && kw.pill.bucketIndex === bucketIndex;
+            const visibleAll = filterEntriesByKeywords(this.basePool(), kw.keys, this.kwOptions()).length;  // what clicking All shows
+            const active = (keyIndex, bucketIndex) => (keyIndex < 0 ? !!kw.pill : kw.pills[keyIndex] === bucketIndex);
             const pill = (label, count, keyIndex, bucketIndex, on) => `<button type="button" class="nlp-kw-pill${on ? ' is-active' : ''}" data-act="kw-pill" data-key-index="${keyIndex}" data-bucket-index="${bucketIndex}">${escapeHtml(label)} (${count})</button>`;
-            bar.innerHTML = [pill('All', model.total, '', '', !kw.pill)]
-                .concat(model.pills.map((p) => pill(p.label, p.count, p.keyIndex, p.bucketIndex, active(p.keyIndex, p.bucketIndex))))
-                .concat(kw.onlyMatched ? [] : [pill('Unmatched', model.unmatched, -1, -1, active(-1, -1))]).join('');
+            const parts = [pill('All', visibleAll, '', '',!kw.pill && !Object.keys(kw.pills).length)];
+            kw.keys.forEach((key, keyIndex) => {
+                model.pills.filter((p) => p.keyIndex === keyIndex).concat(model.nonePills.filter((p) => p.keyIndex === keyIndex))
+                    .forEach((p) => parts.push(pill(p.label, p.count, p.keyIndex, p.bucketIndex, active(p.keyIndex, p.bucketIndex))));
+            });
+            if (!kw.onlyMatched) parts.push(pill('Unmatched', model.unmatched, -1, -1, active(-1, -1)));
+            bar.innerHTML = parts.join('');
         }
 
         basePool() {
             return this.state.hideMissing ? this.state.entries.filter((entry) => entry.image_exists !== false && entry.preview_url) : this.state.entries;
         }
 
-        /** Hide missing + Only matched, without the clicked pill: what the pill counts describe. */
+        /** Hide missing minus Exclude hits, without Isolate matched or the clicked pills: the universe the pill counts describe,
+         *  so every bucket and per-key (none) pill shows what clicking it would show. */
         keywordPool() {
-            const kw = this.state.kw;
-            if (!kw.keys.length) return this.basePool();
-            return filterEntriesByKeywords(this.basePool(), kw.keys, { onlyMatched: kw.onlyMatched, matchMode: kw.matchMode, matcher: (e) => this.kwMatch(e) });
+            const base = this.basePool();
+            if (!this.state.kw.excludeTerms.length) return base;
+            return base.filter((entry) => !this.kwMatch(entry).excluded);
         }
 
         poolEntries() {
             const kw = this.state.kw;
-            if (!kw.keys.length) return this.basePool();
-            return filterEntriesByKeywords(this.basePool(), kw.keys, { onlyMatched: kw.onlyMatched, matchMode: kw.matchMode, activePill: kw.pill, matcher: (e) => this.kwMatch(e) });
+            if (!this.kwActive()) return this.basePool();
+            return filterEntriesByKeywords(this.basePool(), kw.keys, this.kwOptions({ activePill: kw.pill, activePills: kw.pills }));
         }
 
         resolutionBuckets() {
-            return this.state.hideMissing || this.state.kw.keys.length ? computeResolutions(this.poolEntries()) : this.state.resolutions;
+            return this.state.hideMissing || this.kwActive() ? computeResolutions(this.poolEntries()) : this.state.resolutions;
         }
 
         renderResolutionOptions() {
@@ -1887,8 +2276,23 @@
             select.value = this.state.resolution;
         }
 
+        /** "Keep logs apart" is in effect: several logs loaded, no other grouping chosen. */
+        keepApart() {
+            const s = this.state;
+            return s.separateLogs && s.group === 'none' && s.loadedLogs.length > 1;
+        }
+
         visibleEntries() {
-            return sortEntries(filterByResolution(this.poolEntries(), this.state.resolution), this.state.sort, this.state.reverse, this.state.kw.keys);
+            const kw = this.state.kw;
+            const sortOne = (list) => {
+                const sorted = sortEntries(list, this.state.sort, this.state.reverse, kw.keys);
+                return kw.onlyMatched ? sorted : promoteMatchedEntries(sorted, kw.keys, this.kwOptions());  // matches stay above the rest, even Reversed
+            };
+            const pool = filterByResolution(this.poolEntries(), this.state.resolution);
+            if (!this.keepApart()) return sortOne(pool);
+            const byLog = new Map(this.state.loadedLogs.map((rel) => [rel, []]));
+            pool.forEach((entry) => { if (!byLog.has(entry.source_log)) byLog.set(entry.source_log, []); byLog.get(entry.source_log).push(entry); });
+            return Array.from(byLog.values()).flatMap(sortOne);  // logs in the order they were loaded; the chosen sort applies inside each
         }
 
         applyGalleryStyle() {
@@ -1920,12 +2324,13 @@
             const media = src
                 ? `<img loading="lazy" src="${escapeHtml(src)}" alt="${escapeHtml(entry.filename)}" draggable="false">`
                 : '<div class="nlp-missing">Image missing</div>';
-            const actions = src
+            const info = `<button type="button" class="nlp-mini" data-act="inspect" data-key="${escapeHtml(entry._key)}" title="Read the full prompt and settings">Info</button>`;
+            const actions = info + (src
                 ? `<a class="nlp-mini" href="${escapeHtml(entry.full_url)}" target="_blank" rel="noopener">Open Full</a>
                    <button type="button" class="nlp-mini" data-act="stage" data-path="${escapeHtml(entry.image_rel)}">Stage</button>`
-                : '';
+                : '');
             return `
-                <div class="nlp-card${this.entryPicked(entry) ? ' is-picked' : ''}" data-key="${escapeHtml(entry._key)}" style="${cardStyle}">
+                <div class="nlp-card${this.entryPicked(entry) ? ' is-picked' : ''}${s.inspectOpen && s.inspectedKey === entryStableId(entry) ? ' is-inspected' : ''}" data-key="${escapeHtml(entry._key)}" style="${cardStyle}">
                     <div class="nlp-media" style="${mediaStyle}">
                         ${media}
                         ${dims ? `<span class="nlp-dims">${escapeHtml(dims)}</span>` : ''}
@@ -1939,7 +2344,7 @@
         /** Groups for the gallery; with several logs loaded in log order, each log's images sit under a divider naming it. */
         galleryGroups(entries) {
             const s = this.state;
-            if (!(s.group === 'none' && s.sort === 'log' && s.loadedLogs.length > 1)) return groupEntries(entries, s.group, s.kw.keys);
+            if (!((s.group === 'none' && s.sort === 'log' && s.loadedLogs.length > 1) || this.keepApart())) return groupEntries(entries, s.group, s.kw.keys);
             const runs = [];
             entries.forEach((entry) => {
                 const run = runs[runs.length - 1];
@@ -1974,6 +2379,8 @@
             const filtered = base - pool;
             count.textContent = s.entries.length ? entries.length + ' / ' + pool + ' images · ' + s.loadedLogs.length + ' logs' + (hidden > 0 ? ' · ' + hidden + ' missing hidden' : '') + (filtered > 0 ? ' · ' + filtered + ' filtered' : '') : '';
             this.renderKeywordPanel();
+            this.renderInspector();
+            this.updateReloadUI();
             this.updatePickUI();
         }
 
