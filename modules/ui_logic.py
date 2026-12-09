@@ -250,6 +250,63 @@ def validate_outpaint_generate_request(named_args, workflow_selection=None):
     return ''
 
 
+def _reference_image_size(value):
+    """Return ``(width, height)`` for a path/array/tensor/PIL/dict image, or ``None`` if unreadable."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        for key in ('image', 'background'):
+            if value.get(key) is not None:
+                return _reference_image_size(value.get(key))
+        return None
+    try:
+        if isinstance(value, (str, os.PathLike)):
+            text = str(value).strip()
+            if not text:
+                return None
+            from PIL import Image
+            with Image.open(text) as img:
+                return int(img.width), int(img.height)
+        if hasattr(value, 'width') and hasattr(value, 'height') and not hasattr(value, 'shape'):
+            return int(value.width), int(value.height)
+        shape = getattr(value, 'shape', None)
+        if shape is not None and len(shape) >= 2:
+            if len(shape) == 4:
+                return int(shape[2]), int(shape[1])
+            return int(shape[1]), int(shape[0])
+    except Exception:
+        return None
+    return None
+
+
+def validate_reference_guidance_request(named_args, workflow_selection):
+    """Reference Guidance (P5-M07-W04a): queue-time checks; silent when it is off."""
+    from modules.reference_guidance import resolve_reference_guidance_config
+
+    surface = workflow_selection.source_surface
+    if surface not in {'inpaint', 'outpaint'}:
+        return ''
+    ref_cfg = resolve_reference_guidance_config(named_args, surface)
+    if not ref_cfg.any_enabled:
+        return ''
+    if surface == 'inpaint' and is_flux_fill_inpaint_route(workflow_selection.inpaint_route):
+        return (
+            "Reference Guidance is only supported on SDXL Inpaint and Outpaint. "
+            "Switch Inpaint Route to SDXL or turn off Reference Guidance, then Generate again."
+        )
+    if ref_cfg.detail_enabled:
+        if ref_cfg.control_image is None:
+            return "Inject Reference Detail is enabled, but no Reference Image is uploaded in the Reference Guidance panel."
+        bb_size = _reference_image_size(named_args.get(f'{surface}_bb_image'))
+        ctrl_size = _reference_image_size(ref_cfg.control_image)
+        if bb_size is not None and ctrl_size is not None and ctrl_size != bb_size:
+            return (
+                f"Reference image size ({ctrl_size[0]}x{ctrl_size[1]}) must match "
+                f"BB image size ({bb_size[0]}x{bb_size[1]})."
+            )
+    return ''
+
+
 def validate_required_image_slots(named_args, workflow_selection):
     surface = workflow_selection.source_surface
     if surface in {'upscale', 'super_upscale', 'color_enhanced_upscale'}:
@@ -316,6 +373,7 @@ def validate_user_correctable_generate_request(named_args, workflow_selection=No
         validate_inpaint_generate_request,
         validate_outpaint_generate_request,
         validate_required_image_slots,
+        validate_reference_guidance_request,
     ):
         message = validator(named_args, selection)
         if message:

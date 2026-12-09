@@ -90,10 +90,10 @@ def format_metadata_preview(parameters, metadata_scheme=None):
         display_only_keys = ['vae', 'cn']
     elif workflow == 'inpaint_sdxl':
         deployable_keys = ['prompt', 'inpaint_prompt', 'negative_prompt', 'prompt_presets', 'base_model', 'seed', 'sampler', 'scheduler', 'steps', 'cfg_scale', 'loras', 'inpaint_route', 'inpaint_engine']
-        display_only_keys = ['resolution', 'vae', 'cn']
+        display_only_keys = ['resolution', 'vae', 'cn', 'denoising_strength', 'reference_guidance']
     elif workflow == 'outpaint_sdxl':
         deployable_keys = ['prompt', 'outpaint_prompt', 'negative_prompt', 'prompt_presets', 'base_model', 'seed', 'sampler', 'scheduler', 'steps', 'cfg_scale', 'loras', 'outpaint_engine']
-        display_only_keys = ['resolution', 'vae', 'cn']
+        display_only_keys = ['resolution', 'vae', 'cn', 'denoising_strength', 'reference_guidance']
     elif workflow == 'flux_fill_inpaint':
         deployable_keys = ['prompt', 'inpaint_prompt', 'seed', 'steps', 'sampler', 'scheduler']
         display_only_keys = ['t5', 'clip_l', 'ae', 'resolution', 'cn']

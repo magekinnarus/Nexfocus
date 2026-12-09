@@ -261,6 +261,7 @@ class ResidentUnetSpine:
                         latent_image=latent,
                         reference_noise=noise,
                         denoise_mask=denoise_mask,
+                        sigmas=sigmas,
                     ),
                     scaled_noise,
                     sigmas,
@@ -416,6 +417,7 @@ class ResidentUnetSpine:
         latent_image: torch.Tensor,
         reference_noise: torch.Tensor,
         denoise_mask: torch.Tensor | None = None,
+        sigmas: torch.Tensor | None = None,
     ):
         model_options = dict(getattr(execution_unet, "model_options", {}) or {})
         model_options["quality"] = {
@@ -425,6 +427,23 @@ class ResidentUnetSpine:
         disable_cfg1_optimization = bool(model_options.get("disable_cfg1_optimization", False))
         cfg_pp = "_cfg_pp" in self.request.sampler
         model_sampling = execution_unet.model.model_sampling
+
+        # Run-bound color/reference overlay worker (prepared before model_fn so the
+        # Reference Guidance pull can run ahead of the outside-mask hold).
+        color_worker = None
+        pull_inside_mask = False
+        if self.request.color_extraction and self.request.color_extraction.enabled and getattr(self, "x_center", None) is not None:
+            from backend.sdxl_assembly.color_extraction_worker import ColorExtractionWorker
+            color_spec = self.request.color_extraction
+            color_worker = ColorExtractionWorker(color_spec)
+            sigma_ref, sigma_min = ColorExtractionWorker.resolve_sigma_bounds(
+                color_spec,
+                sigmas=sigmas,
+                model_sigma_max=float(model_sampling.sigma_max),
+            )
+            color_worker.prepare(x_center=self.x_center, sigma_max=sigma_ref, sigma_min=sigma_min)
+            self._active_color_worker = color_worker
+            pull_inside_mask = bool(color_spec.mask_only)
 
         def model_fn(x: torch.Tensor, sigma: torch.Tensor, **kwargs: Any) -> torch.Tensor:
             active_mask = kwargs.get("denoise_mask", denoise_mask)
@@ -474,18 +493,16 @@ class ResidentUnetSpine:
                 adaptive_cfg=self.request.adaptive_cfg,
                 diffusion_progress=diffusion_progress,
             )
+            if pull_inside_mask and color_worker is not None:
+                # Reference pull: inside the mask only, before the outside-mask hold.
+                out = color_worker.correct_denoised(out, sigma, mask=active_mask)
             if active_mask is not None and latent_mask is not None:
                 latent_ref = latent_image.to(device=out.device, dtype=out.dtype)
                 out = out * active_mask + latent_ref * latent_mask
             return out
 
-        # Wrap model_fn locally with ColorExtractionWorker if enabled
-        if self.request.color_extraction and self.request.color_extraction.enabled and getattr(self, "x_center", None) is not None:
-            from backend.sdxl_assembly.color_extraction_worker import ColorExtractionWorker
-            color_worker = ColorExtractionWorker(self.request.color_extraction)
-            color_worker.prepare(x_center=self.x_center, sigma_max=float(model_sampling.sigma_max))
-            self._active_color_worker = color_worker
-
+        # Whole-frame overlay (color_enhanced_upscale): wrap model_fn after its output.
+        if color_worker is not None and not pull_inside_mask:
             original_model_fn = model_fn
             def wrapped_model_fn(x: torch.Tensor, sigma: torch.Tensor, **kwargs: Any) -> torch.Tensor:
                 out = original_model_fn(x, sigma, **kwargs)

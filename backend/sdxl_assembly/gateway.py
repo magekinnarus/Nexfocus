@@ -86,6 +86,14 @@ def _spatial_context_signature(spatial_context: Any) -> Any:
     pre_bb_image = getattr(spatial_context, "pre_bb_image", None)
     pre_bb_mask = getattr(spatial_context, "pre_bb_mask", None)
     pre_blend_mask = getattr(spatial_context, "pre_blend_mask", None)
+    ref_detail = getattr(spatial_context, "reference_detail", None)
+    ref_detail_signature = None
+    if ref_detail is not None:
+        ref_detail_signature = (
+            getattr(getattr(ref_detail, "control_image", None), "fingerprint", None),
+            int(ref_detail.levels),
+            round(float(ref_detail.strength), 8),
+        )
 
     return (
         str(getattr(spatial_context, "mode", "") or ""),
@@ -102,6 +110,7 @@ def _spatial_context_signature(spatial_context: Any) -> Any:
         str(getattr(spatial_context, "outpaint_direction", "") or ""),
         int(getattr(spatial_context, "outpaint_expansion_size", 0) or 0),
         bool(getattr(spatial_context, "outpaint_pixelate", False)),
+        ref_detail_signature,
     )
 
 

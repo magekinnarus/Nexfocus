@@ -135,6 +135,15 @@ PARAM_REGISTRY: List[ParamDef] = [
     ParamDef('outpaint_step2_checkbox', 'outpaint_step2_checkbox', False, bool),
     ParamDef('outpaint_engine', 'outpaint_engine', 'None', str),
     ParamDef('outpaint_strength', 'outpaint_strength', 1.0, float),
+    # Reference Guidance (P5-M07-W04a), default off
+    ParamDef('outpaint_ref_image', 'outpaint_ref_image', None),
+    ParamDef('outpaint_ref_detail_enabled', 'outpaint_ref_detail_enabled', False, bool),
+    ParamDef('outpaint_ref_detail_levels', 'outpaint_ref_detail_levels', 4, int),
+    ParamDef('outpaint_ref_detail_strength', 'outpaint_ref_detail_strength', 1.0, float),
+    ParamDef('outpaint_ref_pull_enabled', 'outpaint_ref_pull_enabled', False, bool),
+    ParamDef('outpaint_ref_pull_strength', 'outpaint_ref_pull_strength', 0.5, float),
+    ParamDef('outpaint_ref_pull_fade_exponent', 'outpaint_ref_pull_fade_exponent', 2.0, float),
+    ParamDef('outpaint_ref_pull_stop_at', 'outpaint_ref_pull_stop_at', 0.5, float),
 
     # --- Inpaint/Outpaint shared ---
     ParamDef('inpaint_outpaint_expansion_size', 'inpaint_outpaint_expansion_size', 384, int),
@@ -150,6 +159,15 @@ PARAM_REGISTRY: List[ParamDef] = [
     ParamDef('inpaint_step2_checkbox', 'inpaint_step2_checkbox', False, bool),
     ParamDef('inpaint_engine', 'inpaint_engine', 'None', str),
     ParamDef('inpaint_strength', 'inpaint_strength', 0.5, float),
+    # Reference Guidance (P5-M07-W04a), default off
+    ParamDef('inpaint_ref_image', 'inpaint_ref_image', None),
+    ParamDef('inpaint_ref_detail_enabled', 'inpaint_ref_detail_enabled', False, bool),
+    ParamDef('inpaint_ref_detail_levels', 'inpaint_ref_detail_levels', 4, int),
+    ParamDef('inpaint_ref_detail_strength', 'inpaint_ref_detail_strength', 1.0, float),
+    ParamDef('inpaint_ref_pull_enabled', 'inpaint_ref_pull_enabled', False, bool),
+    ParamDef('inpaint_ref_pull_strength', 'inpaint_ref_pull_strength', 0.5, float),
+    ParamDef('inpaint_ref_pull_fade_exponent', 'inpaint_ref_pull_fade_exponent', 2.0, float),
+    ParamDef('inpaint_ref_pull_stop_at', 'inpaint_ref_pull_stop_at', 0.5, float),
     ParamDef('inpaint_erode_or_dilate', 'inpaint_erode_or_dilate', 0, int),
     ParamDef('debugging_inpaint_preprocessor', 'debugging_inpaint_preprocessor', False, bool),
     ParamDef('inpaint_disable_initial_latent', 'inpaint_disable_initial_latent', False, bool),

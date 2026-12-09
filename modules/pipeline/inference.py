@@ -790,6 +790,11 @@ def process_task(task_state, task_dict, current_task_id, total_count, all_steps,
             log_telemetry("assembly_route_failure", f"task_id={current_task_id} error={e}")
             raise
     else:
+        from modules.reference_guidance import resolve_reference_guidance_config
+        if resolve_reference_guidance_config(task_state, workflow_plan.route_id).any_enabled:
+            raise RuntimeError(
+                f"Reference Guidance requires the SDXL assembly lane, which is unavailable for this request: {assembly_reason}"
+            )
         logging.getLogger(__name__).info(
             "[SDXL Route] Routing request %d/%d to Legacy Unified SDXL Runtime path. Reason: %s",
             current_task_id + 1, total_count, assembly_reason or "N/A"

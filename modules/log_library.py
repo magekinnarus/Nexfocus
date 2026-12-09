@@ -1113,6 +1113,10 @@ def _json_rows(record: dict) -> list[tuple[str, str]]:
     add("Seed", "seed", "Seed", "task_seed")
     add("Resolution", "resolution", "Resolution")
     add("Workflow", "workflow", "Workflow")
+    add("Denoising Strength", "denoising_strength")
+    if isinstance(record.get("reference_guidance"), dict):
+        from modules.reference_guidance import build_reference_guidance_log_rows
+        rows.extend((label, str(value)) for label, _key, value in build_reference_guidance_log_rows(record["reference_guidance"]))
     loras = record.get("loras")
     index = 0
     if isinstance(loras, list):

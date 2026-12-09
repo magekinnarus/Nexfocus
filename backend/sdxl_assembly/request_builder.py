@@ -879,6 +879,22 @@ def build_assembly_request(
     if plan.route_id == "color_enhanced_upscale":
         from backend.sdxl_assembly.contracts import ColorExtractionSpec
         color_extraction_spec = ColorExtractionSpec(enabled=True)
+    elif plan.route_id in {"inpaint", "outpaint"}:
+        # Reference Guidance Step (B): per-step pull inside the mask, SDXL inpaint/outpaint only.
+        from backend.sdxl_assembly.contracts import ColorExtractionSpec
+        from modules.reference_guidance import resolve_reference_guidance_config
+        ref_cfg = resolve_reference_guidance_config(task_state, plan.route_id)
+        if ref_cfg.pull_enabled:
+            color_extraction_spec = ColorExtractionSpec(
+                enabled=True,
+                restore_cfg=ref_cfg.pull_fade_exponent,
+                restore_cfg_s_tmin=0.0,
+                strength=ref_cfg.pull_strength,
+                use_start_sigma=True,
+                stop_at=ref_cfg.pull_stop_at,
+                mask_only=True,
+                allow_zero_exponent=True,
+            )
 
     tiled_refinement_spec = None
     if plan.route_id == "super_upscale":
@@ -906,7 +922,7 @@ def build_assembly_request(
     spatial_context_descriptor = build_spatial_context_descriptor(task_state, image_input_result)
 
     assembly_route_id = "txt2img_assembly"
-    if color_extraction_spec is not None:
+    if plan.route_id == "color_enhanced_upscale":
         assembly_route_id = "color_enhancement"
     elif tiled_refinement_spec is not None:
         assembly_route_id = "super_upscale"
@@ -1107,6 +1123,21 @@ def build_spatial_context_descriptor(
         float(getattr(task_state, 'outpaint_strength', 1.0)) if plan.route_id == "outpaint" else None
     )
 
+    reference_detail = None
+    if plan.route_id in {"inpaint", "outpaint"} and mode in {"inpaint", "outpaint"}:
+        from backend.sdxl_assembly.contracts import ReferenceDetailSpec
+        from modules.reference_guidance import resolve_reference_guidance_config
+        ref_cfg = resolve_reference_guidance_config(task_state, plan.route_id)
+        if ref_cfg.detail_enabled:
+            if ref_cfg.control_image is None:
+                raise SDXLAssemblyValidationError("Inject Reference Detail is enabled, but no Reference Image was provided.")
+            control_desc = _make_control_image_descriptor(ref_cfg.control_image, "Reference Detail image")
+            reference_detail = ReferenceDetailSpec(
+                control_image=control_desc,
+                levels=int(ref_cfg.detail_levels),
+                strength=float(ref_cfg.detail_strength),
+            )
+
     return SpatialContextDescriptor(
         mode=mode,
         source_image=source_image_desc,
@@ -1122,4 +1153,5 @@ def build_spatial_context_descriptor(
         outpaint_direction=outpaint_direction,
         outpaint_expansion_size=outpaint_expansion_size,
         outpaint_pixelate=outpaint_pixelate,
+        reference_detail=reference_detail,
     )

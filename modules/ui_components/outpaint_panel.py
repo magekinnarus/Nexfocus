@@ -1,6 +1,7 @@
 import gradio as gr
 import modules.config
 import modules.flags as flags
+from modules.ui_components.inpaint_panel import build_reference_guidance_accordion
 
 def build_outpaint_tab():
     """
@@ -29,6 +30,8 @@ def build_outpaint_tab():
         value=str(modules.config.default_outpaint_expansion_size),
         info='Number of pixels to add during outpainting. Default is 384.'
     )
+
+    results.update(build_reference_guidance_accordion('outpaint_ref'))
 
     return results
 

@@ -279,6 +279,8 @@ def _release_route_runtime_state(task_state):
     task_state.context_mask = None
     task_state.outpaint_input_image = None
     task_state.outpaint_mask_image = None
+    task_state.inpaint_ref_image = None
+    task_state.outpaint_ref_image = None
     for cn_type in list(task_state.cn_tasks.keys()):
         task_state.cn_tasks[cn_type] = []
     task_state.ensure_cn_task_maps()

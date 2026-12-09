@@ -644,6 +644,11 @@ with shared.gradio_root:
             'outpaint_step2_checkbox': outpaint_step2_checkbox,
             'outpaint_bb_image': outpaint_bb_image_path,
             'outpaint_bb_mask_data': outpaint_bb_mask_data,
+            # Reference Guidance (hidden path fields carry the dedicated Reference Image)
+            **{f'{ref_prefix}_{suffix}': panel_result[f'{ref_prefix}_{suffix}']
+               for ref_prefix, panel_result in (('inpaint_ref', inpaint_panel_result), ('outpaint_ref', outpaint_panel_result))
+               for suffix in ('image', 'detail_enabled', 'detail_levels', 'detail_strength',
+                              'pull_enabled', 'pull_strength', 'pull_fade_exponent', 'pull_stop_at')},
             'remove_base_image': remove_base_image_path,
             'remove_prompt': remove_prompt,
             'remove_mask_image': remove_mask_image_path,

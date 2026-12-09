@@ -205,6 +205,19 @@ def save_and_log(task_state, height, width, images, task_dict, use_expansion, lo
         elif workflow_id == 'color_enhance':
             v2_record['prompt_description'] = str(getattr(task_state, 'upscale_prompt', '') or '')
 
+        if workflow_id in ('inpaint_sdxl', 'outpaint_sdxl'):
+            from modules.reference_guidance import (
+                build_reference_guidance_metadata,
+                resolve_reference_guidance_config,
+            )
+            strength_attr = 'inpaint_strength' if workflow_id == 'inpaint_sdxl' else 'outpaint_strength'
+            v2_record['denoising_strength'] = float(getattr(task_state, strength_attr, 1.0))
+            ref_meta = build_reference_guidance_metadata(
+                resolve_reference_guidance_config(task_state, workflow_id)
+            )
+            if ref_meta is not None:
+                v2_record['reference_guidance'] = ref_meta
+
         # Hidden fields (stored in JSON record, omitted from preview and apply)
         v2_record['sharpness'] = float(task_state.sharpness)
         v2_record['clip_skip'] = int(task_state.clip_skip)
@@ -272,6 +285,11 @@ def save_and_log(task_state, height, width, images, task_dict, use_expansion, lo
             d.append(('Seed', 'seed', str(v2_record['seed'])))
         if 'vae' in v2_record:
             d.append(('VAE', 'vae', v2_record['vae']))
+        if 'denoising_strength' in v2_record:
+            d.append(('Denoising Strength', 'denoising_strength', v2_record['denoising_strength']))
+        if 'reference_guidance' in v2_record:
+            from modules.reference_guidance import build_reference_guidance_log_rows
+            d.extend(build_reference_guidance_log_rows(v2_record['reference_guidance']))
 
         for li, (n, w) in enumerate(v2_record.get('loras', [])):
             d.append((f'LoRA {li + 1}', f'lora_combined_{li + 1}', f'{n} : {w}'))

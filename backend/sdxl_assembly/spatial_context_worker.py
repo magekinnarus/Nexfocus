@@ -250,6 +250,40 @@ class SpatialContextWorker:
                 bbox_area_ratio = self._bbox_area_ratio(bbox, pixels.shape[1], pixels.shape[2])
                 mask_coverage = float(bb_mask.mean().item()) if bb_mask.numel() else 0.0
 
+        # Reference Guidance Step (A): inject reference detail into the BB pixels
+        # before fingerprinting and VAE encoding (pixel space, float32 [0, 1]).
+        if mode in ("inpaint", "outpaint") and desc.reference_detail is not None:
+            detail = desc.reference_detail
+            ctrl_pixels = detail.control_image.pixels
+            bb_h, bb_w = int(bb_pixels.shape[1]), int(bb_pixels.shape[2])
+            ctrl_h, ctrl_w = int(ctrl_pixels.shape[1]), int(ctrl_pixels.shape[2])
+            if (ctrl_h, ctrl_w) != (bb_h, bb_w):
+                raise ValueError(
+                    f"Reference image size ({ctrl_w}x{ctrl_h}) must match BB image size ({bb_w}x{bb_h})."
+                )
+            if int(ctrl_pixels.shape[0]) != int(bb_pixels.shape[0]):
+                if int(ctrl_pixels.shape[0]) == 1:
+                    ctrl_pixels = ctrl_pixels.expand(int(bb_pixels.shape[0]), -1, -1, -1)
+                else:
+                    raise ValueError(
+                        f"Reference image batch ({int(ctrl_pixels.shape[0])}) must be 1 or match "
+                        f"BB batch ({int(bb_pixels.shape[0])})."
+                    )
+            from backend.sdxl_assembly.wavelet_color import wavelet_decomposition
+            bb_bchw = bb_pixels.movedim(-1, 1).to(dtype=torch.float32)
+            ctrl_bchw = ctrl_pixels.movedim(-1, 1).to(device=bb_bchw.device, dtype=torch.float32)
+            ctrl_high, _ = wavelet_decomposition(ctrl_bchw, levels=int(detail.levels))
+            bb_pixels = (
+                torch.clamp(bb_bchw + float(detail.strength) * ctrl_high, 0.0, 1.0)
+                .movedim(1, -1)
+                .contiguous()
+                .cpu()
+            )
+            log_telemetry(
+                "reference_detail_apply",
+                f"mode={mode} levels={int(detail.levels)} strength={float(detail.strength):.4f} size={bb_w}x{bb_h}",
+            )
+
         # Compute fingerprints for PreparedSpatialContext
         import hashlib
         def _hash_tensor(t: torch.Tensor | None) -> str:

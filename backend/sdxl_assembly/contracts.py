@@ -99,6 +99,14 @@ class SpatialMaskDescriptor:
     mask: torch.Tensor  # shape [B, H, W], float32 CPU tensor, values 0.0 or 1.0
 
 @dataclass(frozen=True)
+class ReferenceDetailSpec:
+    """Step (A): pixel-space wavelet detail target built from a BB-sized reference image."""
+    control_image: SpatialImageDescriptor
+    levels: int = 4
+    strength: float = 1.0
+
+
+@dataclass(frozen=True)
 class SpatialContextDescriptor:
     mode: str  # "image", "inpaint", or "outpaint"
     source_image: SpatialImageDescriptor
@@ -120,6 +128,9 @@ class SpatialContextDescriptor:
     outpaint_direction: Optional[str] = None
     outpaint_expansion_size: int = 0
     outpaint_pixelate: bool = False
+
+    # Reference Guidance Step (A): optional detail target applied before VAE encode
+    reference_detail: Optional[ReferenceDetailSpec] = None
 
 @dataclass(frozen=True)
 class PreparedSpatialContext:
@@ -341,6 +352,12 @@ class ColorExtractionSpec:
     restore_cfg: float = 4.0
     restore_cfg_s_tmin: float = 0.0
     wavelet_levels: int = 5
+    # Reference Guidance Step (B) extensions; defaults keep color_enhanced_upscale unchanged.
+    strength: float = 1.0
+    use_start_sigma: bool = False
+    stop_at: Optional[float] = None
+    mask_only: bool = False
+    allow_zero_exponent: bool = False
 
 
 @dataclass(frozen=True)
